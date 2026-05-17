@@ -121,6 +121,16 @@ confirm each auto-selected deletion. With this flag those deletions proceed \
 silently. You are still prompted for groups where no canon member exists. \
 Required by --sort-photos, which always operates non-interactively.")]
     no_confirmation: bool,
+
+    /// skip rescanning the canon directory, trusting the database is already up to date for it
+    #[arg(long, long_help = "\
+Skip rescanning the canon directory and trust that its database entries are \
+already current. Canon can grow very large, and rescanning it on every run \
+can take a long time. Use this flag when you know nothing has changed under \
+canon since the last scan — for example, when you are sorting new photos into \
+an already-indexed archive. Requires --canon. If any files under canon have \
+changed since the last scan, duplicate detection may produce incorrect results.")]
+    safe_canon: bool,
 }
 
 /// Build the ordered list of directories to scan: canon first (if provided and not already
@@ -175,7 +185,16 @@ fn main() -> Result<()> {
         .map(|p| p.as_path())
         .collect();
 
-    ui::run_scan(&conn, &all_directories)?;
+    let skip_canon: Option<&Path> = if args.safe_canon {
+        args.canon.as_deref().unwrap_or_else(|| {
+            eprintln!("Error: --safe-canon requires --canon.");
+            std::process::exit(1);
+        })
+        .into()
+    } else {
+        None
+    };
+    ui::run_scan(&conn, &all_directories, skip_canon)?;
 
     enum Op<'a> {
         DupDirs,

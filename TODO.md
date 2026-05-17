@@ -83,3 +83,12 @@ The one thing to be aware of: any tests that use hardcoded Unix paths like /a/b/
 
 
 cargo run -- "/home/whit/Dropbox/kemmey2016/family/Family/Pictures to Send/" --sort-photos --canon /home/whit/Dropbox/photos/ --delete --no-confirmation
+
+
+
+
+sort_photos should not resort photos every time, it's too slow.  maybe assume canon is already sorted?  if you want to sort it, you can specify it both places?  but probably have to at least scan it every time, or do i need to?  not sure that sorting depends on what's in the database
+
+
+
+

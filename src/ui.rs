@@ -57,9 +57,13 @@ pub fn show_scanning_dir(dir: &Path) {
     println!("Scanning directory: {:?}", dir);
 }
 
-pub fn run_scan(conn: &Connection, directories: &[&Path]) -> Result<()> {
+pub fn run_scan(conn: &Connection, directories: &[&Path], skip_canon: Option<&Path>) -> Result<()> {
     let mut total_invalid_paths = 0usize;
     for &directory in directories {
+        if skip_canon.is_some_and(|c| c == directory) {
+            println!("Skipping canon directory (--safe-canon): {}", directory.display());
+            continue;
+        }
         if !directory.exists() {
             eprintln!(
                 "Warning: Directory {:?} does not exist, skipping",
