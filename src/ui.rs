@@ -762,8 +762,14 @@ pub fn show_sort_summary(moved: usize, skipped: usize, deleted_dups: usize) {
     );
 }
 
-pub fn run_sort_photos(conn: &Connection, directories: &[&Path], canon: &Path) -> Result<()> {
+pub fn run_sort_photos(conn: &Connection, directories: &[&Path], canon: &Path, skip_canon: Option<&Path>) -> Result<()> {
     for &root in directories {
+        if let Some(sc) = skip_canon {
+            if root == sc {
+                println!("Skipping canon directory (--skip-canon): {:?}", root);
+                continue;
+            }
+        }
         show_sort_root_header(root);
         let stats = photos::sort_root(conn, root, canon, &mut |event| match event {
             photos::SortEvent::FileCount(n) => show_sort_file_count(n),

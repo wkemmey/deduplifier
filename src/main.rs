@@ -65,9 +65,11 @@ Merge two or more directory trees into --canon. Every file found under the \
 source directories (any directory that is not --canon) is moved into the \
 matching subdirectory path under --canon. If a file with identical content \
 already exists in --canon it is treated as a true duplicate and deleted from \
-the source instead of being moved. Files with the same name but different \
-content are renamed with a numeric suffix to avoid collisions. The database \
-is updated to reflect every move and deletion.")]
+the source. If a file with the same relative path but different content exists \
+in both places, the conflict is resolved by mtime: the newer file overwrites \
+the older one, and the older is deleted. Without --no-confirmation you are \
+prompted for each conflict and can choose to keep canon, keep source, or skip. \
+The database is updated to reflect every move and deletion.")]
     merge: bool,
 
     /// sort photos into a date-based folder hierarchy
@@ -122,15 +124,18 @@ silently. You are still prompted for groups where no canon member exists. \
 Required by --sort-photos, which always operates non-interactively.")]
     no_confirmation: bool,
 
-    /// skip rescanning the canon directory, trusting the database is already up to date for it
+    /// skip processing the canon directory, trusting the database is already up to date for it
     #[arg(long, long_help = "\
-Skip rescanning the canon directory and trust that its database entries are \
-already current. Canon can grow very large, and rescanning it on every run \
-can take a long time. Use this flag when you know nothing has changed under \
-canon since the last scan — for example, when you are sorting new photos into \
-an already-indexed archive. Requires --canon. If any files under canon have \
-changed since the last scan, duplicate detection may produce incorrect results.")]
-    safe_canon: bool,
+Skip all processing of the canon directory — both rescanning/hashing and \
+sorting photos within it — trusting that its database entries are already \
+current. Use this when canon is large and stable: nothing under it has changed \
+since the last full scan, and all its photos are already in their correct \
+date-based locations. Requires --canon. \n\
+\n\
+Warning: if files under canon have been added, moved, or changed since the \
+last scan, duplicate detection may miss matches or flag false positives, and \
+--sort-photos will not reorganize any unsorted files that exist in canon.")]
+    skip_canon: bool,
 }
 
 /// Build the ordered list of directories to scan: canon first (if provided and not already
@@ -185,15 +190,21 @@ fn main() -> Result<()> {
         .map(|p| p.as_path())
         .collect();
 
-    let skip_canon: Option<&Path> = if args.safe_canon {
+    let skip_canon: Option<&Path> = if args.skip_canon {
         args.canon.as_deref().unwrap_or_else(|| {
-            eprintln!("Error: --safe-canon requires --canon.");
+            eprintln!("Error: --skip-canon requires --canon.");
             std::process::exit(1);
         })
         .into()
     } else {
         None
     };
+    if skip_canon.is_some() {
+        eprintln!(
+            "Warning: --skip-canon is set. Canon will not be scanned or sorted. \
+             Only use this if you are confident the database is fully up to date for canon."
+        );
+    }
     ui::run_scan(&conn, &all_directories, skip_canon)?;
 
     enum Op<'a> {
@@ -268,7 +279,7 @@ fn main() -> Result<()> {
         }
         Op::SortPhotos { canon } => {
             ui::show_section("Sorting photos into date-based directories");
-            ui::run_sort_photos(&conn, &all_directories, canon)?;
+            ui::run_sort_photos(&conn, &all_directories, canon, skip_canon)?;
         }
     }
 
