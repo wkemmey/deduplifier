@@ -1082,6 +1082,20 @@ fn summarize(index: &Index, removed: &PathSet) -> (Vec<ClassRow>, Vec<Review>) {
 // Rendering
 // ---------------------------------------------------------------------------
 
+/// Plan files always end in `.plan` (which is git-ignored, so a plan is never committed by
+/// accident). The name given on the command line is without it; the extension is appended
+/// unless the name already ends with it.
+pub fn plan_file_name(name: &str) -> std::result::Result<std::path::PathBuf, String> {
+    if name.is_empty() {
+        return Err("the plan name must not be empty".to_string());
+    }
+    if name.ends_with(".plan") {
+        Ok(name.into())
+    } else {
+        Ok(format!("{name}.plan").into())
+    }
+}
+
 pub fn fmt_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -1941,6 +1955,15 @@ mod tests {
         assert_eq!(plan.merges.len(), 1);
         let adds: Vec<&str> = plan.merges[0].adds.iter().map(|a| a.dest_rel.as_str()).collect();
         assert_eq!(adds, vec!["f6 (from 2005a).jpg", "only.jpg"]);
+    }
+
+    #[test]
+    fn plan_names_get_the_plan_extension_exactly_once() {
+        let name = |n: &str| plan_file_name(n).unwrap().display().to_string();
+        assert_eq!(name("cleanup"), "cleanup.plan");
+        assert_eq!(name("cleanup.plan"), "cleanup.plan");
+        assert_eq!(name("backups/2026.cleanup"), "backups/2026.cleanup.plan");
+        assert!(plan_file_name("").is_err());
     }
 
     #[test]

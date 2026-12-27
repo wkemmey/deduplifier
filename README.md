@@ -14,7 +14,7 @@ A Rust command-line application that scans directories, computes hashes for file
   - Finds duplicate files (with `--files`)
 - **Interactive Deletion**: With `--delete`, walks through each duplicate group and asks which copy to keep; requires typing the full path to confirm deletion
 - **Canonical Directory**: With `--canon`, automatically keeps whichever copy lives under the specified path, making bulk cleanup scriptable
-- **Consolidation Plan**: With `--plan FILE`, writes a reviewable text plan of safe deletions and protected version families, without changing anything
+- **Consolidation Plan**: With `--plan NAME`, writes a reviewable text plan (`NAME.plan`) of safe deletions and protected version families, without changing anything
 
 ## Installation
 
@@ -79,14 +79,14 @@ Use a custom database file:
 deduplifier -d my_hashes.db /path/to/directory
 ```
 
-Write a consolidation plan (read-only; never overwrites an existing file):
+Write a consolidation plan to `cleanup.plan` (read-only; never overwrites an existing file). Give the name without the extension: `.plan` is added, and `*.plan` is git-ignored so a plan is never committed by accident:
 ```bash
-deduplifier --plan cleanup.plan --canon /my/canon /path/to/other
+deduplifier --plan cleanup --canon /my/canon /path/to/other
 ```
 
 ## Plan files
 
-`--plan FILE` analyses the database and proposes what could be removed or merged, without touching any file. Blocks are separated by blank lines; `key: value` lines are data and lines starting with `#` are comments (evidence for you to read). The header shows, per file type, how much is duplicated and how much the plan removes.
+`--plan NAME` analyses the database and writes `NAME.plan`, proposing what could be removed or merged, without touching any file. Blocks are separated by blank lines; `key: value` lines are data and lines starting with `#` are comments (evidence for you to read). The header shows, per file type, how much is duplicated and how much the plan removes.
 
 ```
 DELETE
@@ -145,12 +145,12 @@ canon/2010/2010-07/2010-07-14/maine_vacation/IMG_1234.jpg
 
 ## Applying a plan
 
-After you have reviewed (and edited) a plan file, `--apply FILE` carries it out. No directories are needed and no scan is run first:
+After you have reviewed (and edited) a plan file, `--apply NAME` carries out `NAME.plan` (again, without the extension). No directories are needed and no scan is run first:
 
 ```bash
-deduplifier --apply cleanup.plan --dry-run                      # verify everything, change nothing
-deduplifier --apply cleanup.plan --quarantine /mnt/storage/q    # move instead of delete
-deduplifier --apply cleanup.plan                                # asks you to type 'apply'
+deduplifier --apply cleanup --dry-run                      # verify everything, change nothing
+deduplifier --apply cleanup --quarantine /mnt/storage/q    # move instead of delete
+deduplifier --apply cleanup                                # asks you to type 'apply'
 ```
 
 Nothing in the file is trusted. Every entry is re-verified against the files on disk as they are right now (the database is only a cache of hashes; a file whose size or mtime no longer matches is re-hashed):

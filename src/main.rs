@@ -110,10 +110,12 @@ Folders made up only of such words are skipped when looking for a label. Also us
 --plan when noting folder names that would be lost.")]
     label_ignore: Vec<String>,
 
-    /// write a reviewable consolidation plan to FILE (read-only analysis)
-    #[arg(long, value_name = "FILE", long_help = "\
+    /// write a reviewable consolidation plan to NAME.plan (read-only analysis)
+    #[arg(long, value_name = "NAME", value_parser = plan::plan_file_name, long_help = "\
 Analyse everything in the database under the given directories and write a plan \
-file proposing what could be deleted or merged, without changing anything. Each \
+file NAME.plan (give the name without the extension; '.plan' is added, and is \
+git-ignored so a plan is never committed by accident) proposing what could be \
+deleted or merged, without changing anything. Each \
 DELETE block names the directory to remove (src) and the directory that still holds \
 all of its content (keep): src is an exact copy of keep (same relative paths, \
 identical content), or contains only photos/music/video whose content already \
@@ -130,12 +132,13 @@ never serve as the surviving copy of anything, and each says how much of it exis
 nowhere else. REVIEW blocks list large duplicates the plan does not handle. With \
 --canon, nothing under canon is removed and canon is preferred as the keeper. Delete \
 any block you disagree with; anything not listed is left alone. Lines starting with \
-'#' are comments. An existing FILE is never overwritten.")]
+'#' are comments. An existing NAME.plan is never overwritten.")]
     plan: Option<PathBuf>,
 
-    /// carry out a plan file written by --plan (verifies everything first)
-    #[arg(long, value_name = "FILE", long_help = "\
-Carry out a plan file written by --plan, after you have reviewed and edited it. \
+    /// carry out the plan file NAME.plan written by --plan (verifies everything first)
+    #[arg(long, value_name = "NAME", value_parser = plan::plan_file_name, long_help = "\
+Carry out the plan file NAME.plan written by --plan (give the name without the \
+extension), after you have reviewed and edited it. \
 Nothing in the file is trusted: every entry is re-verified against the files on disk \
 as they are right now (files whose size or mtime changed since the last scan are \
 re-hashed). A DELETE is carried out only if every file in src is in keep with identical \
