@@ -1,0 +1,1224 @@
+//! Carries out a plan file written by `--plan`.
+//!
+//! The plan is advice, not authority: nothing in it is trusted. Before anything is touched,
+//! every entry is re-verified against the files that are on disk right now (the database is
+//! only a cache of hashes, and each file is re-hashed when its size or mtime no longer match):
+//!
+//! * `DELETE src/keep` — every file in `src` must be in `keep` with identical content, at the
+//!   same relative path; for folders that are (almost) all photos/music/video, anywhere under
+//!   `keep` is enough.
+//! * `MERGE from/into` — both must be folders of photos/documents. Files only `from` has are
+//!   copied across, never overwriting anything (a clash gets a `(from <folder>)` suffix); every
+//!   copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`.
+//! * `JUNK path` — the folder must be one the junk rules recognise by name.
+//!
+//! If any entry fails verification nothing is changed. Runs are idempotent: an entry whose
+//! source is already gone counts as done, so an interrupted run can simply be repeated.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use rusqlite::Connection;
+use walkdir::WalkDir;
+
+use crate::{classify, db, file_system, hashing, plan, utils};
+
+const SEP: char = std::path::MAIN_SEPARATOR;
+/// How many offending files are named in an error message.
+const MAX_REPORTED: usize = 5;
+
+// ---------------------------------------------------------------------------
+// Plan file parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Delete {
+        src: PathBuf,
+        keep: PathBuf,
+        line: usize,
+    },
+    Merge {
+        from: PathBuf,
+        into: PathBuf,
+        delete_source: bool,
+        line: usize,
+    },
+    Junk {
+        path: PathBuf,
+        line: usize,
+    },
+}
+
+impl Entry {
+    pub fn describe(&self) -> String {
+        match self {
+            Entry::Delete { src, line, .. } => format!("DELETE {} (line {line})", src.display()),
+            Entry::Merge { from, line, .. } => format!("MERGE {} (line {line})", from.display()),
+            Entry::Junk { path, line } => format!("JUNK {} (line {line})", path.display()),
+        }
+    }
+}
+
+struct Block {
+    action: String,
+    line: usize,
+    fields: Vec<(String, String, usize)>,
+}
+
+/// Parse a plan file. Blocks start with an unindented keyword; indented `key: value` lines
+/// belong to the block above; `#` lines and blank lines are ignored. Anything unrecognised is
+/// an error rather than being skipped: a mistyped `DELTE` must not silently do nothing.
+pub fn parse_plan(text: &str) -> std::result::Result<Vec<Entry>, Vec<String>> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for (i, raw) in text.lines().enumerate() {
+        let number = i + 1;
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            blocks.push(Block {
+                action: trimmed.to_string(),
+                line: number,
+                fields: Vec::new(),
+            });
+        } else if let Some(block) = blocks.last_mut() {
+            match line.trim_start().split_once(':') {
+                Some((key, value)) => block.fields.push((
+                    key.trim().to_string(),
+                    // the writer pads values for alignment; a path never starts or ends with spaces
+                    value.trim().to_string(),
+                    number,
+                )),
+                None => errors.push(format!("line {number}: expected `key: value`")),
+            }
+        } else {
+            errors.push(format!("line {number}: data before any block"));
+        }
+    }
+
+    let mut entries = Vec::new();
+    for block in &blocks {
+        match block.action.as_str() {
+            // informational blocks: nothing to do
+            "FAMILY" | "REVIEW" => {}
+            "DELETE" => {
+                let src = take_path(block, "src", &mut errors);
+                let keep = take_path(block, "keep", &mut errors);
+                reject_unknown(block, &["src", "keep"], &mut errors);
+                if let (Some(src), Some(keep)) = (src, keep) {
+                    entries.push(Entry::Delete { src, keep, line: block.line });
+                }
+            }
+            "MERGE" => {
+                let from = take_path(block, "from", &mut errors);
+                let into = take_path(block, "into", &mut errors);
+                reject_unknown(block, &["from", "into", "delete-source"], &mut errors);
+                let delete_source = match find_field(block, "delete-source") {
+                    None => Some(true),
+                    Some((value, _)) if value.eq_ignore_ascii_case("yes") => Some(true),
+                    Some((value, _)) if value.eq_ignore_ascii_case("no") => Some(false),
+                    Some((value, number)) => {
+                        errors.push(format!(
+                            "line {number}: delete-source must be yes or no, not `{value}`"
+                        ));
+                        None
+                    }
+                };
+                if let (Some(from), Some(into), Some(delete_source)) = (from, into, delete_source) {
+                    entries.push(Entry::Merge {
+                        from,
+                        into,
+                        delete_source,
+                        line: block.line,
+                    });
+                }
+            }
+            "JUNK" => {
+                let path = take_path(block, "path", &mut errors);
+                reject_unknown(block, &["path"], &mut errors);
+                if let Some(path) = path {
+                    entries.push(Entry::Junk { path, line: block.line });
+                }
+            }
+            other => errors.push(format!(
+                "line {}: unknown block type `{other}` (expected DELETE, MERGE, JUNK, FAMILY or REVIEW)",
+                block.line
+            )),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(entries)
+    } else {
+        Err(errors)
+    }
+}
+
+fn find_field<'a>(block: &'a Block, key: &str) -> Option<(&'a str, usize)> {
+    block
+        .fields
+        .iter()
+        .find(|(k, _, _)| k == key)
+        .map(|(_, v, n)| (v.as_str(), *n))
+}
+
+fn take_path(block: &Block, key: &str, errors: &mut Vec<String>) -> Option<PathBuf> {
+    let found: Vec<&(String, String, usize)> =
+        block.fields.iter().filter(|(k, _, _)| k == key).collect();
+    match found.as_slice() {
+        [] => {
+            errors.push(format!(
+                "line {}: {} block is missing `{key}:`",
+                block.line, block.action
+            ));
+            None
+        }
+        [(_, value, number)] => {
+            let path = PathBuf::from(value);
+            if value.is_empty() || !path.is_absolute() {
+                errors.push(format!("line {number}: `{key}` must be an absolute path, not `{value}`"));
+                None
+            } else {
+                Some(path)
+            }
+        }
+        [_, (_, _, number), ..] => {
+            errors.push(format!("line {number}: `{key}:` appears twice in one block"));
+            None
+        }
+    }
+}
+
+fn reject_unknown(block: &Block, known: &[&str], errors: &mut Vec<String>) {
+    for (key, _, number) in &block.fields {
+        if !known.contains(&key.as_str()) {
+            errors.push(format!(
+                "line {number}: unknown key `{key}` in {} block",
+                block.action
+            ));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shape validation (no I/O)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Verify and report, but change nothing.
+    pub dry_run: bool,
+    /// Move removed folders here (same filesystem) instead of deleting them.
+    pub quarantine: Option<PathBuf>,
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn depth(path: &Path) -> usize {
+    path.components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count()
+}
+
+/// Check the plan as a whole, without touching the disk: sane paths, and no entry removes
+/// something another entry relies on.
+pub fn validate_shape(entries: &[Entry], options: &Options) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut removed: Vec<(&Path, String, bool)> = Vec::new(); // (path, label, is_junk)
+    let mut kept: Vec<(&Path, String)> = Vec::new();
+
+    for entry in entries {
+        let label = entry.describe();
+        match entry {
+            Entry::Delete { src, keep, .. } => {
+                removed.push((src, label.clone(), false));
+                kept.push((keep, label));
+            }
+            Entry::Merge { from, into, delete_source, .. } => {
+                if overlaps(from, into) {
+                    errors.push(format!("{label}: from and into overlap"));
+                }
+                if *delete_source {
+                    removed.push((from, label.clone(), false));
+                }
+                kept.push((into, label));
+            }
+            Entry::Junk { path, .. } => removed.push((path, label, true)),
+        }
+    }
+
+    for (path, label, _) in removed.iter().map(|(p, l, j)| (*p, l, *j)).chain(
+        kept.iter().map(|(p, l)| (*p, l, false)),
+    ) {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            errors.push(format!("{label}: `..` is not allowed in paths"));
+        }
+        if depth(path) < 2 {
+            errors.push(format!("{label}: {} is too close to the root", path.display()));
+        }
+    }
+
+    for (i, (a, a_label, _)) in removed.iter().enumerate() {
+        for (b, b_label, _) in &removed[i + 1..] {
+            if overlaps(a, b) {
+                errors.push(format!("{a_label} and {b_label} remove overlapping folders"));
+            }
+        }
+    }
+    for (path, label, is_junk) in &removed {
+        for (keeper, keeper_label) in &kept {
+            // junk inside a keeper may go; anything else overlapping a keeper may not
+            let conflict = if *is_junk {
+                keeper.starts_with(path)
+            } else {
+                overlaps(path, keeper)
+            };
+            if conflict && label != keeper_label {
+                errors.push(format!("{label} removes a folder that {keeper_label} depends on"));
+            } else if conflict && !*is_junk {
+                errors.push(format!("{label} removes its own keeper"));
+            }
+        }
+        if let Some(quarantine) = &options.quarantine {
+            if overlaps(path, quarantine) {
+                errors.push(format!("{label}: the quarantine folder overlaps it"));
+            }
+        }
+    }
+    errors
+}
+
+// ---------------------------------------------------------------------------
+// Verification against the files on disk
+// ---------------------------------------------------------------------------
+
+struct FileInfo {
+    path: PathBuf,
+    rel: String,
+    size: u64,
+    mtime: i64,
+}
+
+fn file_info(path: &Path, rel: String) -> Result<FileInfo> {
+    let meta = fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(FileInfo {
+        path: path.to_path_buf(),
+        rel,
+        size: meta.len(),
+        mtime: utils::mtime(path)?,
+    })
+}
+
+/// The files that count when comparing folders: regular files, minus housekeeping files and
+/// anything inside a junk folder (the planner leaves both out of its comparisons too).
+fn list_files(dir: &Path) -> Result<Vec<FileInfo>> {
+    let dir_str = utils::path_to_str(dir)?.trim_end_matches(SEP).to_string();
+    let mut files = Vec::new();
+    for entry in WalkDir::new(dir).follow_links(false) {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let path_str = utils::path_to_str(path)?;
+        if classify::is_neutral(path_str) || plan::junk_folder(path_str, &dir_str).is_some() {
+            continue;
+        }
+        files.push(file_info(path, path_str[dir_str.len() + SEP.len_utf8()..].to_string())?);
+    }
+    Ok(files)
+}
+
+/// A file's hash: the database's if its size and mtime still match, otherwise re-computed
+/// from the file (and the database refreshed).
+fn verified_hash(conn: &Connection, file: &FileInfo) -> Result<String> {
+    if let Some(record) = db::get_file(conn, &file.path)? {
+        if record.modified == file.mtime && record.size as u64 == file.size {
+            return Ok(record.hash);
+        }
+    }
+    let hash = hashing::compute_file_hash(&file.path)
+        .with_context(|| format!("hashing {}", file.path.display()))?;
+    db::upsert_file(conn, &file.path, &hash, file.size as i64, file.mtime)?;
+    Ok(hash)
+}
+
+fn hashes_of(conn: &Connection, files: &[FileInfo]) -> Result<HashSet<String>> {
+    files.iter().map(|f| verified_hash(conn, f)).collect()
+}
+
+/// The hashes of every file in some folders, remembered during one verification pass:
+/// many entries share a keeper, and hashing it once is enough. A fresh cache is used
+/// whenever an entry is about to be carried out, so it never sees stale content.
+#[derive(Default)]
+pub struct Cache(std::collections::HashMap<PathBuf, HashSet<String>>);
+
+impl Cache {
+    fn hashes_under(&mut self, conn: &Connection, dir: &Path) -> Result<&HashSet<String>> {
+        if !self.0.contains_key(dir) {
+            let set = hashes_of(conn, &list_files(dir)?)?;
+            self.0.insert(dir.to_path_buf(), set);
+        }
+        Ok(&self.0[dir])
+    }
+}
+
+/// A regular file (not a symlink) that really lives inside `root` once symlinks in the path
+/// are resolved. A symlink in a keeper pointing back at the folder being removed would
+/// otherwise pass for a surviving copy.
+fn regular_file_inside(path: &Path, root: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && path.canonicalize().is_ok_and(|real| real.starts_with(root))
+}
+
+/// What running an entry would do, established from the disk as it is now.
+#[derive(Debug)]
+pub enum Checked {
+    /// Its source is already gone.
+    AlreadyDone,
+    Delete {
+        files: usize,
+        bytes: u64,
+    },
+    Merge {
+        copies: Vec<Copy>,
+        files: usize,
+        bytes: u64,
+        already_present: usize,
+        delete_source: bool,
+    },
+    Junk {
+        files: usize,
+        bytes: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct Copy {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    pub hash: String,
+    pub size: u64,
+}
+
+pub fn check_entry(conn: &Connection, entry: &Entry, cache: &mut Cache) -> Result<Checked> {
+    match entry {
+        Entry::Delete { src, keep, .. } => check_delete(conn, src, keep, cache),
+        Entry::Merge { from, into, delete_source, .. } => {
+            check_merge(conn, from, into, *delete_source, cache)
+        }
+        Entry::Junk { path, .. } => check_junk(path),
+    }
+}
+
+fn check_delete(
+    conn: &Connection,
+    src: &Path,
+    keep: &Path,
+    cache: &mut Cache,
+) -> Result<Checked> {
+    if !src.exists() {
+        return Ok(Checked::AlreadyDone);
+    }
+    if !src.is_dir() {
+        bail!("{} is not a folder", src.display());
+    }
+    if !keep.is_dir() {
+        bail!("keep folder {} does not exist", keep.display());
+    }
+    let (real_src, real_keep) = (src.canonicalize()?, keep.canonicalize()?);
+    if overlaps(&real_src, &real_keep) {
+        bail!(
+            "{} and {} are the same folder, or one is inside the other, once symlinks are resolved",
+            src.display(),
+            keep.display()
+        );
+    }
+
+    let files = list_files(src)?;
+    let anywhere_is_enough = classify::is_mostly_media(files.iter().map(|f| f.rel.as_str()));
+    let (mut missing, mut missing_count) = (Vec::new(), 0usize);
+
+    for file in &files {
+        let hash = verified_hash(conn, file)?;
+        let same_place = keep.join(&file.rel);
+        let mut preserved = regular_file_inside(&same_place, &real_keep)
+            && verified_hash(conn, &file_info(&same_place, file.rel.clone())?)? == hash;
+        if !preserved && anywhere_is_enough {
+            preserved = cache.hashes_under(conn, keep)?.contains(&hash);
+        }
+        if !preserved {
+            missing_count += 1;
+            if missing.len() < MAX_REPORTED {
+                missing.push(file.rel.clone());
+            }
+        }
+    }
+    if missing_count > 0 {
+        bail!(
+            "{missing_count} file(s) are not preserved in {} (for example: {})",
+            keep.display(),
+            missing.join(", ")
+        );
+    }
+    Ok(Checked::Delete {
+        files: files.len(),
+        bytes: files.iter().map(|f| f.size).sum(),
+    })
+}
+
+fn check_merge(
+    conn: &Connection,
+    from: &Path,
+    into: &Path,
+    delete_source: bool,
+    cache: &mut Cache,
+) -> Result<Checked> {
+    if !from.exists() {
+        return Ok(Checked::AlreadyDone);
+    }
+    if !from.is_dir() {
+        bail!("{} is not a folder", from.display());
+    }
+    if !into.is_dir() {
+        bail!("destination {} does not exist", into.display());
+    }
+    let (real_from, real_into) = (from.canonicalize()?, into.canonicalize()?);
+    if overlaps(&real_from, &real_into) {
+        bail!(
+            "{} and {} are the same folder, or one is inside the other, once symlinks are resolved",
+            from.display(),
+            into.display()
+        );
+    }
+    let from_files = list_files(from)?;
+    let into_files = list_files(into)?;
+    for (dir, files) in [(from, &from_files), (into, &into_files)] {
+        if !classify::is_bag(files.iter().map(|f| f.rel.as_str())) {
+            bail!(
+                "{} is not a folder of only photos/music/video/documents; merging is limited to those",
+                dir.display()
+            );
+        }
+    }
+
+    let into_hashes = cache.hashes_under(conn, into)?.clone();
+    let occupied = |path: &Path| fs::symlink_metadata(path).is_ok();
+    let mut plain: Vec<&FileInfo> = Vec::new();
+    let mut clashing: Vec<&FileInfo> = Vec::new();
+    let mut already_present = 0usize;
+    for file in &from_files {
+        let hash = verified_hash(conn, file)?;
+        let target = into.join(&file.rel);
+        let identical = regular_file_inside(&target, &real_into)
+            && verified_hash(conn, &file_info(&target, file.rel.clone())?)? == hash;
+        if identical || into_hashes.contains(&hash) {
+            already_present += 1;
+        } else if occupied(&target) {
+            clashing.push(file);
+        } else {
+            plain.push(file);
+        }
+    }
+
+    let from_name = from
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("source");
+    let mut taken: HashSet<String> = plain.iter().map(|f| f.rel.clone()).collect();
+    let mut copies: Vec<Copy> = Vec::new();
+    for file in &plain {
+        copies.push(Copy {
+            src: file.path.clone(),
+            dest: into.join(&file.rel),
+            hash: verified_hash(conn, file)?,
+            size: file.size,
+        });
+    }
+    for file in &clashing {
+        let dest_rel = plan::suffixed_rel(&file.rel, from_name, &mut taken, |candidate| {
+            fs::symlink_metadata(into.join(candidate)).is_ok()
+        });
+        copies.push(Copy {
+            src: file.path.clone(),
+            dest: into.join(dest_rel),
+            hash: verified_hash(conn, file)?,
+            size: file.size,
+        });
+    }
+    copies.sort_by(|a, b| a.dest.cmp(&b.dest));
+
+    Ok(Checked::Merge {
+        copies,
+        files: from_files.len(),
+        bytes: from_files.iter().map(|f| f.size).sum(),
+        already_present,
+        delete_source,
+    })
+}
+
+fn check_junk(path: &Path) -> Result<Checked> {
+    if !path.exists() {
+        return Ok(Checked::AlreadyDone);
+    }
+    if !path.is_dir() {
+        bail!("{} is not a folder", path.display());
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    if classify::junk_kind(name, parent_name).is_none() {
+        bail!(
+            "{} is not a folder the junk rules recognise; refusing to delete it as junk",
+            path.display()
+        );
+    }
+    let (mut files, mut bytes) = (0usize, 0u64);
+    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            files += 1;
+            bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    Ok(Checked::Junk { files, bytes })
+}
+
+/// Verify the whole plan against the disk. Returns one result per entry, or every problem
+/// found; nothing is changed either way.
+pub fn check_all(
+    conn: &Connection,
+    entries: &[Entry],
+    options: &Options,
+) -> std::result::Result<Vec<Checked>, Vec<String>> {
+    let mut problems = validate_shape(entries, options);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    let mut checked = Vec::new();
+    let mut cache = Cache::default();
+    for entry in entries {
+        match check_entry(conn, entry, &mut cache) {
+            Ok(result) => checked.push(result),
+            Err(error) => problems.push(format!("{}: {error:#}", entry.describe())),
+        }
+    }
+    if problems.is_empty() {
+        Ok(checked)
+    } else {
+        Err(problems)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Doing it
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub already_done: bool,
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    pub copied_files: usize,
+    pub copied_bytes: u64,
+}
+
+/// Re-verify one entry and carry it out (or, with `dry_run`, only report what it would do).
+pub fn run_entry(
+    conn: &Connection,
+    entry: &Entry,
+    options: &Options,
+    on_event: &mut impl FnMut(&str),
+) -> Result<Outcome> {
+    // a fresh cache: what is on disk right now, not what an earlier pass saw
+    let checked = check_entry(conn, entry, &mut Cache::default())?;
+    let mut outcome = Outcome::default();
+    match (entry, checked) {
+        (_, Checked::AlreadyDone) => outcome.already_done = true,
+        (Entry::Delete { src, .. }, Checked::Delete { files, bytes }) => {
+            outcome.removed_files = files;
+            outcome.removed_bytes = bytes;
+            if !options.dry_run {
+                remove_tree(conn, src, options, on_event)?;
+            }
+        }
+        (Entry::Junk { path, .. }, Checked::Junk { files, bytes }) => {
+            outcome.removed_files = files;
+            outcome.removed_bytes = bytes;
+            if !options.dry_run {
+                remove_tree(conn, path, options, on_event)?;
+            }
+        }
+        (
+            Entry::Merge { from, into, .. },
+            Checked::Merge { copies, files, bytes, delete_source, .. },
+        ) => {
+            outcome.copied_files = copies.len();
+            outcome.copied_bytes = copies.iter().map(|c| c.size).sum();
+            if delete_source {
+                outcome.removed_files = files;
+                outcome.removed_bytes = bytes;
+            }
+            if !options.dry_run {
+                for copy in &copies {
+                    copy_verified(conn, copy)?;
+                    on_event(&format!("Copied {} -> {}", copy.src.display(), copy.dest.display()));
+                }
+                if delete_source {
+                    confirm_covered(conn, from, into)?;
+                    remove_tree(conn, from, options, on_event)?;
+                }
+            }
+        }
+        _ => bail!("internal error: entry and check do not match"),
+    }
+    Ok(outcome)
+}
+
+/// Copy without overwriting, re-hash the copy, and record it in the database.
+fn copy_verified(conn: &Connection, copy: &Copy) -> Result<()> {
+    file_system::copy_new_file(&copy.src, &copy.dest)?;
+    let actual = hashing::compute_file_hash(&copy.dest)
+        .with_context(|| format!("hashing the copy {}", copy.dest.display()))?;
+    if actual != copy.hash {
+        bail!(
+            "the copy {} does not match its source {}; nothing has been removed",
+            copy.dest.display(),
+            copy.src.display()
+        );
+    }
+    db::upsert_file(
+        conn,
+        &copy.dest,
+        &actual,
+        copy.size as i64,
+        utils::mtime(&copy.dest)?,
+    )?;
+    Ok(())
+}
+
+/// After a merge: every file in `from` must now be in `into`, or `from` stays.
+fn confirm_covered(conn: &Connection, from: &Path, into: &Path) -> Result<()> {
+    let into_hashes = hashes_of(conn, &list_files(into)?)?;
+    for file in list_files(from)? {
+        if !into_hashes.contains(&verified_hash(conn, &file)?) {
+            bail!(
+                "refusing to remove {}: {} is not in {}",
+                from.display(),
+                file.rel,
+                into.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn remove_tree(
+    conn: &Connection,
+    path: &Path,
+    options: &Options,
+    on_event: &mut impl FnMut(&str),
+) -> Result<()> {
+    match &options.quarantine {
+        Some(dir) => {
+            let dest = quarantine(path, dir)?;
+            on_event(&format!("Quarantined {} -> {}", path.display(), dest.display()));
+        }
+        None => {
+            file_system::delete_dir_all(path)?;
+            on_event(&format!("Removed {}", path.display()));
+        }
+    }
+    db::remove_subtree(conn, path)
+}
+
+/// Move `path` into `dir` under a numbered name and note where it came from.
+fn quarantine(path: &Path, dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder")
+        .to_string();
+    // number from the folders already there, not counting the manifest
+    let mut n = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name() != "manifest.txt")
+        .count();
+    let dest = loop {
+        let candidate = dir.join(format!("{n:05}_{base}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    fs::rename(path, &dest).with_context(|| {
+        format!(
+            "moving {} into the quarantine folder (it must be on the same filesystem)",
+            path.display()
+        )
+    })?;
+    let mut manifest = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("manifest.txt"))?;
+    writeln!(
+        manifest,
+        "{}\t{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        path.display()
+    )?;
+    Ok(dest)
+}
+
+// ------------------------------------------------------------------
+//
+//
+// TESTS
+//
+//
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn open_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        db::setup_schema(&conn).unwrap();
+        conn
+    }
+
+    fn write(root: &Path, rel: &str, content: &str) -> PathBuf {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn delete(src: &Path, keep: &Path) -> Entry {
+        Entry::Delete { src: src.to_path_buf(), keep: keep.to_path_buf(), line: 1 }
+    }
+
+    fn merge(from: &Path, into: &Path, delete_source: bool) -> Entry {
+        Entry::Merge { from: from.to_path_buf(), into: into.to_path_buf(), delete_source, line: 1 }
+    }
+
+    fn check(conn: &Connection, entry: &Entry) -> Result<Checked> {
+        check_entry(conn, entry, &mut Cache::default())
+    }
+
+    fn apply_all(conn: &Connection, entries: &[Entry], options: &Options) -> Result<Vec<Outcome>> {
+        entries
+            .iter()
+            .map(|e| run_entry(conn, e, options, &mut |_| ()))
+            .collect()
+    }
+
+    // -- parsing ---------------------------------------------------------------
+
+    #[test]
+    fn parses_every_block_type_and_ignores_comments_family_and_review() {
+        let text = "\
+# a comment
+DELETE
+  src:  /a/one
+  keep: /b/one
+  # evidence
+
+MERGE
+  from: /a/two
+  into: /b/two
+  delete-source: no
+
+JUNK
+  path: /a/x.app
+
+FAMILY
+  dir: /a/proj01
+  dir: /a/proj02
+
+REVIEW
+  file: /a/big.vhd
+";
+        let entries = parse_plan(text).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                Entry::Delete { src: "/a/one".into(), keep: "/b/one".into(), line: 2 },
+                Entry::Merge { from: "/a/two".into(), into: "/b/two".into(), delete_source: false, line: 7 },
+                Entry::Junk { path: "/a/x.app".into(), line: 12 },
+            ]
+        );
+    }
+
+    #[test]
+    fn paths_keep_spaces_and_colons() {
+        let entries = parse_plan("DELETE\n  src:  /My Photos/Megan's: party\n  keep: /b/k\n").unwrap();
+        assert_eq!(
+            entries,
+            vec![Entry::Delete { src: "/My Photos/Megan's: party".into(), keep: "/b/k".into(), line: 1 }]
+        );
+    }
+
+    #[test]
+    fn mistakes_are_errors_not_silently_skipped() {
+        for (text, expect) in [
+            ("DELTE\n  src: /a\n", "unknown block type"),
+            ("DELETE\n  src: /a\n", "missing `keep:`"),
+            ("DELETE\n  src: a/relative\n  keep: /b\n", "absolute path"),
+            ("DELETE\n  src: /a\n  keep: /b\n  extra: 1\n", "unknown key"),
+            ("MERGE\n  from: /a\n  into: /b\n  delete-source: maybe\n", "yes or no"),
+            ("  src: /a\n", "data before any block"),
+            ("JUNK\n  path: /a\n  path: /b\n", "appears twice"),
+        ] {
+            let errors = parse_plan(text).unwrap_err();
+            assert!(errors.iter().any(|e| e.contains(expect)), "{text:?} -> {errors:?}");
+        }
+    }
+
+    // -- shape -----------------------------------------------------------------
+
+    #[test]
+    fn a_plan_may_not_remove_a_folder_another_entry_keeps() {
+        let entries = vec![
+            delete(Path::new("/x/a"), Path::new("/x/b")),
+            delete(Path::new("/x/b"), Path::new("/x/c")),
+        ];
+        let errors = validate_shape(&entries, &Options::default());
+        assert!(errors.iter().any(|e| e.contains("depends on")), "{errors:?}");
+    }
+
+    #[test]
+    fn overlapping_removals_and_shallow_paths_are_rejected() {
+        let entries = vec![
+            delete(Path::new("/x/a"), Path::new("/y/k")),
+            Entry::Junk { path: "/x/a/b.app".into(), line: 2 },
+            Entry::Junk { path: "/x".into(), line: 3 },
+        ];
+        let errors = validate_shape(&entries, &Options::default());
+        assert!(errors.iter().any(|e| e.contains("overlapping")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("too close to the root")), "{errors:?}");
+    }
+
+    #[test]
+    fn junk_inside_a_keeper_is_allowed() {
+        let entries = vec![
+            delete(Path::new("/x/a"), Path::new("/y/keep")),
+            Entry::Junk { path: "/y/keep/.Trashes".into(), line: 2 },
+        ];
+        assert!(validate_shape(&entries, &Options::default()).is_empty());
+    }
+
+    // -- delete ----------------------------------------------------------------
+
+    #[test]
+    fn delete_removes_an_exact_copy_and_leaves_the_keeper() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        for root in ["a", "b"] {
+            write(dir.path(), &format!("{root}/x/one.txt"), "one");
+            write(dir.path(), &format!("{root}/x/sub/two.txt"), "two");
+        }
+        let (src, keep) = (dir.path().join("a/x"), dir.path().join("b/x"));
+
+        let outcomes = apply_all(&conn, &[delete(&src, &keep)], &Options::default()).unwrap();
+
+        assert_eq!((outcomes[0].removed_files, outcomes[0].removed_bytes), (2, 6));
+        assert!(!src.exists());
+        assert!(keep.join("sub/two.txt").exists());
+    }
+
+    #[test]
+    fn delete_is_refused_if_any_file_is_not_preserved_and_nothing_changes() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        write(dir.path(), "a/x/one.txt", "one");
+        write(dir.path(), "a/x/two.txt", "two");
+        write(dir.path(), "b/x/one.txt", "one");
+        write(dir.path(), "b/x/two.txt", "DIFFERENT");
+        let good_src = write(dir.path(), "c/y/f.txt", "f");
+        write(dir.path(), "d/y/f.txt", "f");
+        let entries = vec![
+            delete(&dir.path().join("c/y"), &dir.path().join("d/y")),
+            delete(&dir.path().join("a/x"), &dir.path().join("b/x")),
+        ];
+
+        let problems = check_all(&conn, &entries, &Options::default()).unwrap_err();
+
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("two.txt"), "{problems:?}");
+        assert!(good_src.exists(), "verification must not change anything");
+    }
+
+    #[test]
+    fn media_may_be_covered_anywhere_under_keep_but_documents_need_the_same_path() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        for i in 1..=3 {
+            write(dir.path(), &format!("photos_old/p{i}.jpg"), &format!("photo{i}"));
+            write(dir.path(), &format!("photos_new/2010/q{i}.jpg"), &format!("photo{i}"));
+            write(dir.path(), &format!("docs_old/d{i}.doc"), &format!("doc{i}"));
+            write(dir.path(), &format!("docs_new/2010/e{i}.doc"), &format!("doc{i}"));
+        }
+        let photos = delete(&dir.path().join("photos_old"), &dir.path().join("photos_new"));
+        let docs = delete(&dir.path().join("docs_old"), &dir.path().join("docs_new"));
+
+        assert!(check(&conn, &photos).is_ok());
+        assert!(check(&conn, &docs).is_err());
+    }
+
+    #[test]
+    fn a_stale_database_is_not_trusted() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let src_file = write(dir.path(), "a/x/f.txt", "original");
+        let keep_file = write(dir.path(), "b/x/f.txt", "original");
+        // the database remembers both files as identical…
+        for f in [&src_file, &keep_file] {
+            let info = file_info(f, "f.txt".into()).unwrap();
+            db::upsert_file(&conn, f, &hashing::compute_file_hash(f).unwrap(), info.size as i64, info.mtime).unwrap();
+        }
+        // …then the keeper changes on disk (different size, so the cached record is stale)
+        fs::write(&keep_file, "changed since the scan").unwrap();
+
+        let result = check(&conn, &delete(&dir.path().join("a/x"), &dir.path().join("b/x")));
+
+        assert!(result.is_err(), "the changed keeper must be re-hashed and found different");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_the_keeper_pointing_back_at_the_source_is_not_a_surviving_copy() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let src_file = write(dir.path(), "a/x/f.txt", "precious");
+        fs::create_dir_all(dir.path().join("b/x")).unwrap();
+        // keep/f.txt looks identical, but it is only a link to the file about to be deleted
+        symlink(&src_file, dir.path().join("b/x/f.txt")).unwrap();
+        // and a whole subfolder that is really the source's
+        write(dir.path(), "a/x/sub/g.txt", "also precious");
+        symlink(dir.path().join("a/x/sub"), dir.path().join("b/x/sub")).unwrap();
+
+        let result = check(&conn, &delete(&dir.path().join("a/x"), &dir.path().join("b/x")));
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("not preserved"), "{error}");
+        assert!(src_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_keeper_that_is_a_symlink_to_the_source_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        write(dir.path(), "a/x/f.txt", "precious");
+        fs::create_dir_all(dir.path().join("b")).unwrap();
+        symlink(dir.path().join("a/x"), dir.path().join("b/x")).unwrap();
+
+        let result = check(&conn, &delete(&dir.path().join("a/x"), &dir.path().join("b/x")));
+
+        assert!(result.unwrap_err().to_string().contains("symlinks"));
+    }
+
+    #[test]
+    fn housekeeping_and_junk_files_do_not_block_a_delete() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        write(dir.path(), "a/x/f.txt", "f");
+        write(dir.path(), "a/x/Thumbs.db", "thumbs-a");
+        write(dir.path(), "a/x/.Trashes/junk.bin", "junk");
+        write(dir.path(), "b/x/f.txt", "f");
+
+        let result = check(&conn, &delete(&dir.path().join("a/x"), &dir.path().join("b/x")));
+
+        assert!(matches!(result, Ok(Checked::Delete { files: 1, .. })), "{result:?}");
+    }
+
+    #[test]
+    fn rerunning_is_harmless_and_dry_run_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        write(dir.path(), "a/x/f.txt", "f");
+        write(dir.path(), "b/x/f.txt", "f");
+        let entry = delete(&dir.path().join("a/x"), &dir.path().join("b/x"));
+
+        let dry = Options { dry_run: true, ..Options::default() };
+        let outcome = run_entry(&conn, &entry, &dry, &mut |_| ()).unwrap();
+        assert_eq!(outcome.removed_files, 1);
+        assert!(dir.path().join("a/x/f.txt").exists());
+
+        run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
+        let again = run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
+        assert!(again.already_done);
+    }
+
+    #[test]
+    fn quarantine_moves_instead_of_deleting_and_records_where_it_came_from() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        write(dir.path(), "a/x/f.txt", "f");
+        write(dir.path(), "b/x/f.txt", "f");
+        let quarantine = dir.path().join("q");
+        let options = Options { quarantine: Some(quarantine.clone()), ..Options::default() };
+
+        run_entry(&conn, &delete(&dir.path().join("a/x"), &dir.path().join("b/x")), &options, &mut |_| ()).unwrap();
+
+        assert!(!dir.path().join("a/x").exists());
+        assert!(quarantine.join("00000_x/f.txt").exists());
+        let manifest = fs::read_to_string(quarantine.join("manifest.txt")).unwrap();
+        assert!(manifest.contains(&dir.path().join("a/x").display().to_string()), "{manifest}");
+    }
+
+    #[test]
+    fn database_rows_are_removed_by_exact_prefix_not_wildcard() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (mine, other) = (dir.path().join("my_photos/f.txt"), dir.path().join("myXphotos/f.txt"));
+        db::upsert_file(&conn, &mine, "h", 1, 0).unwrap();
+        db::upsert_file(&conn, &other, "h", 1, 0).unwrap();
+
+        db::remove_subtree(&conn, &dir.path().join("my_photos")).unwrap();
+
+        assert!(db::get_file(&conn, &mine).unwrap().is_none());
+        assert!(db::get_file(&conn, &other).unwrap().is_some());
+    }
+
+    // -- merge -----------------------------------------------------------------
+
+    fn merge_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        for i in 1..=5 {
+            write(dir, &format!("into/f{i}.jpg"), &format!("photo{i}"));
+            write(dir, &format!("from/f{i}.jpg"), &format!("photo{i}"));
+        }
+        write(dir, "into/f6.jpg", "original six");
+        write(dir, "from/f6.jpg", "edited six");
+        write(dir, "from/only.jpg", "only in from");
+        (dir.join("from"), dir.join("into"))
+    }
+
+    #[test]
+    fn merge_copies_what_is_missing_never_overwrites_and_removes_the_source() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (from, into) = merge_fixture(dir.path());
+        let mtime = fs::metadata(from.join("only.jpg")).unwrap().modified().unwrap();
+
+        let outcome = run_entry(&conn, &merge(&from, &into, true), &Options::default(), &mut |_| ()).unwrap();
+
+        assert_eq!(outcome.copied_files, 2);
+        assert_eq!(fs::read_to_string(into.join("f6.jpg")).unwrap(), "original six");
+        assert_eq!(fs::read_to_string(into.join("f6 (from from).jpg")).unwrap(), "edited six");
+        assert_eq!(fs::read_to_string(into.join("only.jpg")).unwrap(), "only in from");
+        assert_eq!(fs::metadata(into.join("only.jpg")).unwrap().modified().unwrap(), mtime);
+        assert!(!from.exists());
+        assert!(db::get_file(&conn, &into.join("only.jpg")).unwrap().is_some());
+    }
+
+    #[test]
+    fn merge_with_delete_source_no_keeps_the_source() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (from, into) = merge_fixture(dir.path());
+
+        run_entry(&conn, &merge(&from, &into, false), &Options::default(), &mut |_| ()).unwrap();
+
+        assert!(from.join("only.jpg").exists());
+        assert!(into.join("only.jpg").exists());
+    }
+
+    #[test]
+    fn merge_is_refused_for_source_code_folders() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        for i in 1..=5 {
+            write(dir.path(), &format!("into/f{i}.rs"), &format!("code{i}"));
+            write(dir.path(), &format!("from/f{i}.rs"), &format!("code{i}"));
+        }
+        write(dir.path(), "from/new.rs", "new");
+
+        let result = check(&conn, &merge(&dir.path().join("from"), &dir.path().join("into"), true));
+
+        assert!(result.unwrap_err().to_string().contains("merging is limited"));
+    }
+
+    // -- junk ------------------------------------------------------------------
+
+    #[test]
+    fn junk_removes_recognised_folders_and_refuses_everything_else() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        write(dir.path(), "Apps/Tool.app/Contents/a.bin", "x");
+        write(dir.path(), "photos/p.jpg", "p");
+        let app = Entry::Junk { path: dir.path().join("Apps/Tool.app"), line: 1 };
+        let photos = Entry::Junk { path: dir.path().join("photos"), line: 2 };
+
+        assert!(check(&conn, &photos).is_err());
+        run_entry(&conn, &app, &Options::default(), &mut |_| ()).unwrap();
+
+        assert!(!dir.path().join("Apps/Tool.app").exists());
+        assert!(dir.path().join("photos/p.jpg").exists());
+    }
+
+    // -- the whole pipeline ----------------------------------------------------
+
+    #[test]
+    fn a_plan_written_for_real_files_applies_cleanly() {
+        use crate::{plan, scan};
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let conn = open_db();
+        // an exact copy, a merge, junk, and a project that must survive
+        for i in 1..=6 {
+            write(root, &format!("canon/pics/f{i}.jpg"), &format!("photo{i}"));
+            write(root, &format!("old/pics/f{i}.jpg"), &format!("photo{i}"));
+        }
+        write(root, "old/pics/extra.jpg", "extra");
+        write(root, "old/notes.bin", "notes");
+        write(root, "old/Apps/Tool.app/Contents/a.bin", "app");
+        write(root, "work/proj/Gemfile", "gems");
+        write(root, "work/proj/vendor/gems/g.rb", "g");
+        write(root, "other/proj/Gemfile", "gems2");
+        write(root, "other/proj/vendor/gems/g.rb", "g");
+
+        scan::scan_directory(&conn, root, 0, |_, _, _| ()).unwrap();
+        let rows: Vec<plan::FileRow> = db::all_files(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|r| plan::FileRow { path: r.path, hash: r.hash, size: r.size as u64 })
+            .collect();
+        let roots = vec![root.display().to_string()];
+        let canon = root.join("canon").display().to_string();
+        let text = plan::render(&plan::build_plan(rows, &roots, Some(&canon)), &roots);
+
+        let entries = parse_plan(&text).unwrap();
+        assert!(!entries.is_empty(), "{text}");
+        let checked = check_all(&conn, &entries, &Options::default()).unwrap();
+        assert_eq!(checked.len(), entries.len());
+        apply_all(&conn, &entries, &Options::default()).unwrap();
+
+        // canon untouched and now holds everything the old copy had
+        assert!(root.join("canon/pics/extra.jpg").exists());
+        assert!(!root.join("old/Apps/Tool.app").exists());
+        assert!(root.join("work/proj/vendor/gems/g.rb").exists());
+        assert!(root.join("other/proj/vendor/gems/g.rb").exists());
+        // a second run finds everything already done
+        let again = apply_all(&conn, &entries, &Options::default()).unwrap();
+        assert!(again.iter().all(|o| o.already_done));
+    }
+}

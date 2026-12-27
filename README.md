@@ -143,6 +143,26 @@ canon/2010/2010-07/2010-07-14/maine_vacation/IMG_1234.jpg
 - Every original folder name is appended to `albums_catalog.txt` at the root of canon, so a name is never lost when photos merge into a folder with a different label.
 - Photos already in a plain date folder stay valid; labeled and unlabeled photos can share a date.
 
+## Applying a plan
+
+After you have reviewed (and edited) a plan file, `--apply FILE` carries it out. No directories are needed and no scan is run first:
+
+```bash
+deduplifier --apply cleanup.plan --dry-run                      # verify everything, change nothing
+deduplifier --apply cleanup.plan --quarantine /mnt/storage/q    # move instead of delete
+deduplifier --apply cleanup.plan                                # asks you to type 'apply'
+```
+
+Nothing in the file is trusted. Every entry is re-verified against the files on disk as they are right now (the database is only a cache of hashes; a file whose size or mtime no longer matches is re-hashed):
+
+- `DELETE` is carried out only if every file in `src` is in `keep` with identical content at the same relative path; for folders that are (almost) all photos/music/video, anywhere under `keep` is enough. A `keep` that is a symlink, or contains symlinks back into `src`, does not count.
+- `MERGE` needs both folders to be photos/music/video/documents only. Missing files are copied without ever overwriting (a clash is copied as `name (from <folder>).ext`), keeping each file's modification time; every copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`. With `delete-source: no` it is kept.
+- `JUNK` must be a folder the junk rules recognise by name; anything else is refused.
+- If **any** entry fails verification, or entries conflict (one removes a folder another relies on), nothing is changed and every problem is listed. A typo in the file (`DELTE`, a missing `keep:`, a relative path) is an error, never a silent skip.
+- A plan can be applied again after an interruption: entries whose source is already gone count as done.
+- `--quarantine DIR` moves each removed folder into `DIR/00000_<name>` (same filesystem required) and records where it came from in `DIR/manifest.txt`, so nothing is destroyed until you delete the quarantine yourself.
+- Directory hashes in the database are refreshed by the next scan.
+
 ## How It Works
 
 1. **File Scanning**: Walks all specified directories, computing SHA-256 hashes for each file. Progress is shown as a single overwriting line.
@@ -162,6 +182,7 @@ The codebase is split into modules primarily to keep each piece independently te
 - **`scan.rs`**: `scan_directory` ties `db` and `hashing` together — it walks the directory tree, hashes new/changed files, tracks visited paths for stale detection, and triggers the bottom-up directory hash pass. Tested with temp directories and in-memory databases.
 - **`duplicates.rs`**: `find_duplicate_files` and `find_duplicate_directories` query the database for hash collisions and handle interactive deletion. Tested by seeding an in-memory database directly, so no filesystem scanning is needed.
 - **`plan.rs`**: The `--plan` analysis. Works on in-memory file rows (no database or filesystem), so it is tested with synthetic trees, including an independent replay that checks nothing in a plan can lose content.
+- **`apply.rs`**: The `--apply` step. Parses a plan file strictly, re-verifies every entry against the files on disk (never trusting the plan), then carries it out. Tested with temporary directories, including a full plan → apply round trip.
 - **`classify.rs`**: File-type classes (media, documents, source, opaque) and the "bag" test that decides whether a folder's files are independent of each other.
 - **`labels.rs`**: Turns folder names into photo labels and judges whether a file name is informative; shared by `plan.rs` and `photos.rs`.
 

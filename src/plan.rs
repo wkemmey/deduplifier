@@ -632,14 +632,14 @@ fn find_candidates(
     candidates
 }
 
-/// `dir/rel` with ` (from <name>)` inserted before the extension, made unique among
-/// `taken` and the files already in `into`.
-fn suffixed_rel(
-    index: &Index,
-    into: &str,
+/// `rel` with ` (from <name>)` inserted before the extension, made unique among `taken` and
+/// whatever `exists` says is already in the destination. Shared by the planner (which looks
+/// in its index) and by apply (which looks on disk), so both choose the same names.
+pub(crate) fn suffixed_rel(
     rel: &str,
     from_name: &str,
     taken: &mut HashSet<String>,
+    exists: impl Fn(&str) -> bool,
 ) -> String {
     let (folder, file) = match rel.rfind(SEP) {
         Some(i) => (&rel[..=i], &rel[i + SEP.len_utf8()..]),
@@ -656,9 +656,7 @@ fn suffixed_rel(
             format!("{stem} (from {from_name} {n}){ext}")
         };
         let candidate = format!("{folder}{name}");
-        if !taken.contains(&candidate)
-            && index.find(&format!("{into}{SEP}{candidate}")).is_none()
-        {
+        if !taken.contains(&candidate) && !exists(&candidate) {
             taken.insert(candidate.clone());
             return candidate;
         }
@@ -781,7 +779,9 @@ fn find_merge(
             .collect();
         for f in &clashing {
             let rel = f.path[prefix_len..].to_string();
-            let dest_rel = suffixed_rel(index, into, &rel, from_name, &mut taken);
+            let dest_rel = suffixed_rel(&rel, from_name, &mut taken, |candidate| {
+                index.find(&format!("{into}{SEP}{candidate}")).is_some()
+            });
             adds.push(Add { rel, dest_rel });
         }
         adds.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -970,7 +970,7 @@ fn split_junk(rows: Vec<FileRow>, roots: &[String]) -> (Vec<FileRow>, Vec<Junk>)
 }
 
 /// The outermost junk folder `path` sits in below `root`, if any.
-fn junk_folder(path: &str, root: &str) -> Option<(String, JunkKind)> {
+pub(crate) fn junk_folder(path: &str, root: &str) -> Option<(String, JunkKind)> {
     let relative = &path[root.len() + SEP.len_utf8()..];
     let parts: Vec<&str> = relative.split(SEP).collect();
     let mut previous = root.rsplit(SEP).next();

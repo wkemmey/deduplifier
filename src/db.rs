@@ -370,6 +370,24 @@ pub fn upsert_directory(conn: &Connection, path: &Path, hash: &str, size: i64) -
     Ok(())
 }
 
+/// Remove the file and directory records at or below `path`, matching by path prefix.
+/// Unlike [`remove_tree`], `_` and `%` in folder names are not treated as wildcards, so a
+/// folder named `my_photos` can never take `myXphotos` with it.
+pub fn remove_subtree(conn: &Connection, path: &Path) -> Result<()> {
+    let sep = std::path::MAIN_SEPARATOR;
+    let bare = utils::path_to_str(path)?.trim_end_matches(sep).to_string();
+    let start = format!("{bare}{sep}");
+    // the character just after the separator ends the range of paths below `bare`
+    let end = format!("{bare}{}", char::from_u32(sep as u32 + 1).unwrap_or('\u{10FFFF}'));
+    for table in ["files", "directories"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE path = ?1 OR (path >= ?2 AND path < ?3)"),
+            params![bare, start, end],
+        )?;
+    }
+    Ok(())
+}
+
 /// Delete all file records and all directory records whose path starts with
 /// `path` (inclusive). Use this for bulk removal of an entire directory tree.
 pub fn remove_tree(conn: &Connection, path: &Path) -> Result<()> {

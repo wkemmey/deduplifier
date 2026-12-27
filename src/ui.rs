@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::{db, duplicates, file_system, hashing, merge, photos, plan, scan, similar, utils};
+use crate::{apply, db, duplicates, file_system, hashing, merge, photos, plan, scan, similar, utils};
 
 // ---------------------------------------------------------------------------
 // Scan progress
@@ -155,6 +155,115 @@ pub fn run_plan(
         result.reviews.len()
     );
     println!("Nothing was changed. Review the file; unlisted items are left alone.");
+    Ok(())
+}
+
+/// Carry out a reviewed plan file. Everything is verified against the disk first; nothing
+/// changes if any entry fails. Unless `no_confirmation`, you must type `apply` to proceed.
+pub fn run_apply(
+    conn: &Connection,
+    plan_file: &Path,
+    options: &apply::Options,
+    no_confirmation: bool,
+) -> Result<()> {
+    let text = std::fs::read_to_string(plan_file)
+        .map_err(|e| anyhow::anyhow!("reading {}: {e}", plan_file.display()))?;
+    let entries = match apply::parse_plan(&text) {
+        Ok(entries) => entries,
+        Err(errors) => {
+            for error in &errors {
+                eprintln!("  {error}");
+            }
+            anyhow::bail!("{} problem(s) in the plan file; nothing was changed", errors.len());
+        }
+    };
+    println!("Read {} entries from {}.", entries.len(), plan_file.display());
+    println!("Verifying against the files on disk (this can take a while on large folders)...");
+    let checked = match apply::check_all(conn, &entries, options) {
+        Ok(checked) => checked,
+        Err(problems) => {
+            for problem in &problems {
+                eprintln!("  {problem}");
+            }
+            anyhow::bail!(
+                "{} problem(s) found; nothing was changed. Fix or remove those entries and try again.",
+                problems.len()
+            );
+        }
+    };
+
+    let (mut removed_files, mut removed_bytes, mut copied_files, mut copied_bytes, mut done) =
+        (0usize, 0u64, 0usize, 0u64, 0usize);
+    let mut already_in_place = 0usize;
+    for result in &checked {
+        match result {
+            apply::Checked::AlreadyDone => done += 1,
+            apply::Checked::Delete { files, bytes } | apply::Checked::Junk { files, bytes } => {
+                removed_files += files;
+                removed_bytes += bytes;
+            }
+            apply::Checked::Merge { copies, files, bytes, delete_source, already_present } => {
+                copied_files += copies.len();
+                copied_bytes += copies.iter().map(|c| c.size).sum::<u64>();
+                already_in_place += already_present;
+                if *delete_source {
+                    removed_files += files;
+                    removed_bytes += bytes;
+                }
+            }
+        }
+    }
+    println!("All entries verified. {done} already done.");
+    println!(
+        "To do: copy {copied_files} files ({}) into merge destinations ({already_in_place} merge files are already there), then {} {removed_files} files ({}).",
+        plan::fmt_bytes(copied_bytes),
+        if options.quarantine.is_some() { "quarantine" } else { "delete" },
+        plan::fmt_bytes(removed_bytes)
+    );
+    if options.dry_run {
+        println!("Dry run: nothing was changed.");
+        return Ok(());
+    }
+    if checked.iter().all(|c| matches!(c, apply::Checked::AlreadyDone)) {
+        println!("Nothing left to do.");
+        return Ok(());
+    }
+
+    if !no_confirmation {
+        print!("Type 'apply' to carry this out: ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        if line.trim() != "apply" {
+            println!("Cancelled; nothing was changed.");
+            return Ok(());
+        }
+    }
+
+    let total = entries.len();
+    let mut totals = apply::Outcome::default();
+    for (i, entry) in entries.iter().enumerate() {
+        println!("[{}/{}] {}", i + 1, total, entry.describe());
+        let outcome = apply::run_entry(conn, entry, options, &mut |message| println!("  {message}"))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "stopped at {}: {e:#}\nEntries before it were applied. Fix the problem and run the same plan again; finished entries are skipped.",
+                    entry.describe()
+                )
+            })?;
+        totals.removed_files += outcome.removed_files;
+        totals.removed_bytes += outcome.removed_bytes;
+        totals.copied_files += outcome.copied_files;
+        totals.copied_bytes += outcome.copied_bytes;
+    }
+    println!(
+        "\nDone: copied {} files ({}), removed {} files ({}).",
+        totals.copied_files,
+        plan::fmt_bytes(totals.copied_bytes),
+        totals.removed_files,
+        plan::fmt_bytes(totals.removed_bytes)
+    );
+    println!("Run a scan to refresh directory hashes in the database.");
     Ok(())
 }
 

@@ -50,6 +50,28 @@ pub fn delete_file(path: &Path) -> Result<()> {
     fs::remove_file(path).with_context(|| format!("deleting file {}", path.display()))
 }
 
+/// Copy `src` to `dst` without ever overwriting: fails if `dst` already exists. Parent
+/// directories are created as needed, and the copy gets the original's modification time
+/// (the date sorting falls back to it when a photo has no EXIF date).
+pub fn copy_new_file(src: &Path, dst: &Path) -> Result<()> {
+    ensure_parent_exists(dst)?;
+    let modified = fs::metadata(src)
+        .and_then(|m| m.modified())
+        .with_context(|| format!("reading mtime of {}", src.display()))?;
+    let mut input =
+        fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .with_context(|| format!("creating {} (it must not already exist)", dst.display()))?;
+    std::io::copy(&mut input, &mut output)
+        .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+    output.set_modified(modified)?;
+    output.sync_all()?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Directory operations
 // ---------------------------------------------------------------------------

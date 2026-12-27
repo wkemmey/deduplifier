@@ -1,3 +1,4 @@
+mod apply;
 mod classify;
 mod db;
 mod duplicates;
@@ -22,12 +23,13 @@ use clap::Parser;
 #[command(about = "Scan directories, compute hashes, and find duplicates", long_about = None)]
 struct Args {
     /// directories to scan
-    #[arg(required = true, long_help = "\
+    #[arg(required_unless_present = "apply", long_help = "\
 Directories to scan. All provided directories are walked recursively, \
 every file is hashed (SHA-256), and the results are stored in the database. \
 On subsequent runs only files whose modification time has changed are re-hashed, \
 so rescans of large trees are fast. You may list as many directories as you like; \
-they are scanned in the order given (with --canon, if provided, always scanned first).")]
+they are scanned in the order given (with --canon, if provided, always scanned first). \
+Not needed with --apply.")]
     directories: Vec<PathBuf>,
 
     // ── Main operation (exactly one required) ────────────────────────────────
@@ -131,6 +133,33 @@ any block you disagree with; anything not listed is left alone. Lines starting w
 '#' are comments. An existing FILE is never overwritten.")]
     plan: Option<PathBuf>,
 
+    /// carry out a plan file written by --plan (verifies everything first)
+    #[arg(long, value_name = "FILE", long_help = "\
+Carry out a plan file written by --plan, after you have reviewed and edited it. \
+Nothing in the file is trusted: every entry is re-verified against the files on disk \
+as they are right now (files whose size or mtime changed since the last scan are \
+re-hashed). A DELETE is carried out only if every file in src is in keep with identical \
+content at the same relative path (for folders that are almost all photos/music/video, \
+anywhere under keep). A MERGE copies the files only 'from' has into 'into' without ever \
+overwriting, re-hashes every copy, and removes 'from' only once all of its content is \
+confirmed in 'into'. A JUNK folder must be one the junk rules recognise by name. If any \
+entry fails verification, nothing is changed. A plan can be applied again after an \
+interruption: entries whose source is already gone are skipped. Unless \
+--no-confirmation is given you are asked to type 'apply' before anything changes. \
+Directory hashes in the database are refreshed by the next scan.")]
+    apply: Option<PathBuf>,
+
+    /// with --apply: verify and report only; change nothing
+    #[arg(long, long_help = "\
+With --apply, verify every entry and report what would happen, but change nothing.")]
+    dry_run: bool,
+
+    /// with --apply: move removed folders into DIR instead of deleting them
+    #[arg(long, value_name = "DIR", long_help = "\
+With --apply, move each removed folder into DIR (as 00000_<name>, 00001_<name>, …) instead \
+of deleting it, and record where each came from in DIR/manifest.txt. DIR must be on the \
+same filesystem as the folders it receives; delete it yourself once you are happy.")]
+    quarantine: Option<PathBuf>,
     // ── Common options ────────────────────────────────────────────────────────
     /// database file path
     #[arg(long, default_value = "deduplifier.db", long_help = "\
@@ -213,20 +242,25 @@ fn main() -> Result<()> {
         args.merge,
         args.sort_photos,
         args.plan.is_some(),
+        args.apply.is_some(),
     ]
     .iter()
     .filter(|&&b| b)
     .count();
     if op_count == 0 {
         eprintln!(
-            "Error: specify one of --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, or --plan."
+            "Error: specify one of --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, --plan, or --apply."
         );
         std::process::exit(1);
     }
     if op_count > 1 {
         eprintln!(
-            "Error: --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, and --plan are mutually exclusive."
+            "Error: --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, --plan, and --apply are mutually exclusive."
         );
+        std::process::exit(1);
+    }
+    if (args.dry_run || args.quarantine.is_some()) && args.apply.is_none() {
+        eprintln!("Error: --dry-run and --quarantine only apply to --apply.");
         std::process::exit(1);
     }
     if let Some(out) = args.plan.as_deref().filter(|p| p.exists()) {
@@ -244,6 +278,15 @@ fn main() -> Result<()> {
     labels::set_extra_generic_words(&args.label_ignore);
 
     let conn = db::init_database(&args.database)?;
+
+    // Applying a plan verifies against the files themselves, so it needs no scan first.
+    if let Some(plan_file) = args.apply.as_deref() {
+        let options = apply::Options {
+            dry_run: args.dry_run,
+            quarantine: args.quarantine.clone(),
+        };
+        return ui::run_apply(&conn, plan_file, &options, args.no_confirmation);
+    }
 
     let all_directories: Vec<&Path> = build_scan_list(&args.directories, args.canon.as_ref())
         .into_iter()
