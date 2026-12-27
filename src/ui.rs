@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::{db, duplicates, file_system, hashing, merge, photos, scan, similar, utils};
+use crate::{db, duplicates, file_system, hashing, merge, photos, plan, scan, similar, utils};
 
 // ---------------------------------------------------------------------------
 // Scan progress
@@ -110,6 +110,50 @@ pub fn show_scan_newline() {
 // ---------------------------------------------------------------------------
 // Driving functions (run_*) — call logic, handle prompts, drive the loop
 // ---------------------------------------------------------------------------
+
+/// Analyse the database and write a reviewable plan to `out`. Read-only: nothing on
+/// disk or in the database changes. Refuses to overwrite an existing file so a
+/// hand-edited plan is never lost.
+pub fn run_plan(
+    conn: &Connection,
+    directories: &[&Path],
+    canon: Option<&Path>,
+    out: &Path,
+) -> Result<()> {
+    if out.exists() {
+        anyhow::bail!(
+            "{} already exists; remove it or choose another name (plans are never overwritten)",
+            out.display()
+        );
+    }
+    let roots: Vec<String> = directories
+        .iter()
+        .map(|d| utils::path_to_str(d).map(str::to_string))
+        .collect::<Result<_>>()?;
+    let canon = canon.map(utils::path_to_str).transpose()?;
+    let rows = db::all_files(conn)?
+        .into_iter()
+        .map(|r| plan::FileRow {
+            path: r.path,
+            hash: r.hash,
+            size: r.size as u64,
+        })
+        .collect();
+
+    println!("Analysing (this can take a minute on large databases)...");
+    let result = plan::build_plan(rows, &roots, canon);
+    std::fs::write(out, plan::render(&result, &roots))?;
+
+    println!(
+        "Wrote {}: {} DELETE entries reclaiming {}, {} FAMILY groups protected.",
+        out.display(),
+        result.deletes.len(),
+        plan::fmt_bytes(result.reclaimable_bytes()),
+        result.families.len()
+    );
+    println!("Nothing was changed. Review the file; unlisted items are left alone.");
+    Ok(())
+}
 
 pub fn run_dup_files(conn: &Connection) -> Result<()> {
     let groups = duplicates::find_duplicate_files(conn)?;

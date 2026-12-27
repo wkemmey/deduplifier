@@ -4,6 +4,7 @@ mod file_system;
 mod hashing;
 mod merge;
 mod photos;
+mod plan;
 mod scan;
 mod similar;
 mod ui;
@@ -84,6 +85,22 @@ collisions between files with different content are resolved by appending a \
 numeric suffix. Requires --delete and --no-confirmation because it moves and \
 deletes files without prompting.")]
     sort_photos: bool,
+
+    /// write a reviewable consolidation plan to FILE (read-only analysis)
+    #[arg(long, value_name = "FILE", long_help = "\
+Analyse everything in the database under the given directories and write a plan \
+file proposing what could be deleted, without changing anything. Each DELETE \
+block names the directory to remove (src) and the directory that still holds all \
+of its content (keep). An entry is proposed only when src is an exact copy of keep \
+(same relative paths, identical content), or src contains only photos/music/video \
+and every file's content already exists under keep. FAMILY blocks list sibling \
+directories that look like versions of one project (same relative paths, mostly \
+identical content, some files differ); nothing inside a family is ever proposed \
+for deletion. With --canon, nothing under canon is proposed for deletion and canon \
+is preferred as the keeper. Delete any block you disagree with; anything not \
+listed is left alone. Lines starting with '#' are comments. An existing FILE is \
+never overwritten.")]
+    plan: Option<PathBuf>,
 
     // ── Common options ────────────────────────────────────────────────────────
     /// database file path
@@ -166,19 +183,27 @@ fn main() -> Result<()> {
         args.similarity.is_some(),
         args.merge,
         args.sort_photos,
+        args.plan.is_some(),
     ]
     .iter()
     .filter(|&&b| b)
     .count();
     if op_count == 0 {
         eprintln!(
-            "Error: specify one of --dup-dirs, --dup-files, --similarity, --merge, or --sort-photos."
+            "Error: specify one of --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, or --plan."
         );
         std::process::exit(1);
     }
     if op_count > 1 {
         eprintln!(
-            "Error: --dup-dirs, --dup-files, --similarity, --merge, and --sort-photos are mutually exclusive."
+            "Error: --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, and --plan are mutually exclusive."
+        );
+        std::process::exit(1);
+    }
+    if let Some(out) = args.plan.as_deref().filter(|p| p.exists()) {
+        eprintln!(
+            "Error: {} already exists; remove it or choose another name (plans are never overwritten).",
+            out.display()
         );
         std::process::exit(1);
     }
@@ -213,12 +238,15 @@ fn main() -> Result<()> {
         Similarity(f64),
         Merge { canon: &'a Path },
         SortPhotos { canon: &'a Path },
+        Plan { out: &'a Path },
     }
 
     let op = if args.dup_dirs {
         Op::DupDirs
     } else if args.dup_files {
         Op::DupFiles
+    } else if let Some(out) = args.plan.as_deref() {
+        Op::Plan { out }
     } else if let Some(threshold_opt) = args.similarity {
         Op::Similarity(threshold_opt.unwrap_or(0.85))
     } else if args.merge {
@@ -263,6 +291,10 @@ fn main() -> Result<()> {
         Op::DupFiles => {
             ui::show_section("Finding duplicate files");
             ui::run_dup_files(&conn)?;
+        }
+        Op::Plan { out } => {
+            ui::show_section("Building consolidation plan");
+            ui::run_plan(&conn, &all_directories, args.canon.as_deref(), out)?;
         }
         Op::Similarity(threshold) => {
             ui::show_similarity_section(threshold);

@@ -28,3 +28,6 @@ target
 *.db
 *.db-shm
 *.db-wal
+
+# plan files output by deduplifier
+*.plan

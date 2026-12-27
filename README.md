@@ -14,6 +14,7 @@ A Rust command-line application that scans directories, computes hashes for file
   - Finds duplicate files (with `--files`)
 - **Interactive Deletion**: With `--delete`, walks through each duplicate group and asks which copy to keep; requires typing the full path to confirm deletion
 - **Canonical Directory**: With `--canon`, automatically keeps whichever copy lives under the specified path, making bulk cleanup scriptable
+- **Consolidation Plan**: With `--plan FILE`, writes a reviewable text plan of safe deletions and protected version families, without changing anything
 
 ## Installation
 
@@ -77,6 +78,33 @@ Use a custom database file:
 ```bash
 deduplifier -d my_hashes.db /path/to/directory
 ```
+
+Write a consolidation plan (read-only; never overwrites an existing file):
+```bash
+deduplifier --plan cleanup.plan --canon /my/canon /path/to/other
+```
+
+## Plan files
+
+`--plan FILE` analyses the database and proposes what could be removed, without touching any file. Blocks are separated by blank lines; `key: value` lines are data and lines starting with `#` are comments (evidence for you to read):
+
+```
+DELETE
+  src:  /backups/old/photos/2006
+  keep: /canon/photos/2006
+  # 1225 files, 3.0 GB
+  # exact copy: keep has every file at the same relative path with identical content
+
+FAMILY
+  dir: /work/proj01
+  dir: /work/proj02
+  # proj01 vs proj02: 270 shared files identical, 11 differ
+```
+
+- `DELETE` is proposed only when `src` is an exact copy of `keep` (same relative paths, identical content — safe for any file type), or when `src` contains only photos/music/video and every file's content already exists under `keep`.
+- `FAMILY` lists sibling directories that look like versions of one project (same relative paths, mostly identical content, some files differ). Nothing inside a family is ever proposed for deletion.
+- A directory chosen as a keeper is never deleted by another entry, and with `--canon` nothing under canon is ever proposed for deletion (canon is preferred as the keeper).
+- Anything not listed is left alone, so removing a block from the file is always safe.
 
 ## How It Works
 
