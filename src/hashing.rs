@@ -1,97 +1,53 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
 
 use anyhow::Result;
-use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
-use crate::{db, scan};
+/// Bytes read per call when hashing a file. Larger reads mean fewer system calls (about 8%
+/// faster than 8 KiB reads on a cached file, where SHA-256 itself dominates) and give the OS
+/// bigger chunks to read ahead.
+const READ_BUFFER: usize = 1 << 20;
 
-pub fn count_files(root: &Path) -> Result<usize> {
-    let mut count = 0;
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = entry?;
-        if entry.path().is_file() {
-            count += 1;
-        }
-    }
-    Ok(count)
+thread_local! {
+    // One reusable buffer: allocating 1 MiB per file would dominate runs over many small files.
+    static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0u8; READ_BUFFER]);
 }
 
 pub fn compute_file_hash(path: &Path) -> Result<String> {
-    use std::io::Read;
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0; 8192];
-
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+    BUFFER.with(|buffer| -> Result<()> {
+        let mut buffer = buffer.borrow_mut();
+        loop {
+            let n = file.read(&mut buffer[..])?;
+            if n == 0 {
+                return Ok(());
+            }
+            hasher.update(&buffer[..n]);
         }
-        hasher.update(&buffer[..n]);
-    }
-
-    let result = hasher.finalize();
-    Ok(format!("{:x}", result))
+    })?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub fn compute_directory_hash(
-    conn: &Connection,
-    dir_path: &Path,
-    files_by_dir: &HashMap<PathBuf, Vec<scan::FileEntry>>,
-) -> Result<()> {
-    // child files and directories in dir_path, as (name, hash, size) tuples
-    let mut children = Vec::new();
-
-    // Get immediate child files from the in-memory scan structure, not the DB —
-    // this ensures we hash the files just scanned, not stale data from a prior run.
-    if let Some(files) = files_by_dir.get(dir_path) {
-        for file in files {
-            // Use just the filename, not the full path, so hash doesn't depend on directory tree
-            if let Some(filename) = Path::new(&file.path).file_name() {
-                children.push((
-                    filename.to_string_lossy().to_string(),
-                    file.hash.clone(),
-                    file.size,
-                ));
-            }
-        }
-    }
-
-    // Get immediate child directories from the DB — the caller traverses bottom-up,
-    // so child directory hashes are already committed before we hash the parent.
-    for child in db::child_directories(conn, dir_path)? {
-        let child_path = PathBuf::from(&child.path);
-        if let Some(dirname) = child_path.file_name() {
-            children.push((
-                dirname.to_string_lossy().to_string(),
-                child.hash,
-                child.size as u64,
-            ));
-        }
-    }
-
-    // Sort children by name for repeatability
+/// The hash and total size of a directory, from its immediate children as
+/// `(name, hash, size)` — files with their content hash, subdirectories with their own
+/// directory hash. Only names and content hashes go in (sorted by name for repeatability),
+/// never full paths, so identical trees hash alike wherever they sit.
+pub fn directory_hash(children: &mut [(String, String, u64)]) -> (String, u64) {
     children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Compute combined hash using only relative names and content hashes
     let mut hasher = Sha256::new();
     let mut total_size = 0u64;
-    for (name, hash, size) in &children {
+    for (name, hash, size) in children.iter() {
         hasher.update(name.as_bytes());
         hasher.update(b":");
         hasher.update(hash.as_bytes());
         hasher.update(b"\n");
         total_size += size;
     }
-    let dir_hash = format!("{:x}", hasher.finalize());
-
-    db::upsert_directory(conn, dir_path, &dir_hash, total_size as i64)?;
-
-    Ok(())
+    (format!("{:x}", hasher.finalize()), total_size)
 }
 
 // ------------------------------------------------------------------
@@ -105,39 +61,9 @@ pub fn compute_directory_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{directories_with_hash, setup_schema, upsert_directory, EMPTY_DIR_HASH};
+    use crate::db::EMPTY_DIR_HASH;
     use std::fs;
     use tempfile::tempdir;
-
-    fn open_test_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        setup_schema(&conn).unwrap();
-        conn
-    }
-
-    #[test]
-    fn test_count_files_empty_dir() {
-        let dir = tempdir().unwrap();
-        assert_eq!(count_files(dir.path()).unwrap(), 0);
-    }
-
-    #[test]
-    fn test_count_files_with_files() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("a.txt"), "hello").unwrap();
-        fs::write(dir.path().join("b.txt"), "world").unwrap();
-        assert_eq!(count_files(dir.path()).unwrap(), 2);
-    }
-
-    #[test]
-    fn test_count_files_nested() {
-        let dir = tempdir().unwrap();
-        let sub = dir.path().join("sub");
-        fs::create_dir(&sub).unwrap();
-        fs::write(dir.path().join("a.txt"), "hello").unwrap();
-        fs::write(sub.join("b.txt"), "world").unwrap();
-        assert_eq!(count_files(dir.path()).unwrap(), 2);
-    }
 
     #[test]
     fn test_compute_file_hash_known_value() {
@@ -148,6 +74,34 @@ mod tests {
         assert_eq!(
             compute_file_hash(&file).unwrap(),
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+    }
+
+    #[test]
+    fn test_compute_file_hash_of_an_empty_file() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("empty");
+        fs::write(&file, "").unwrap();
+        assert_eq!(compute_file_hash(&file).unwrap(), EMPTY_DIR_HASH);
+    }
+
+    #[test]
+    fn test_compute_file_hash_spans_several_read_buffers() {
+        // 2.5 MiB with a pattern, so a wrong chunk boundary would change the hash
+        let data: Vec<u8> = (0..(READ_BUFFER * 5 / 2)).map(|i| (i % 251) as u8).collect();
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("big.bin");
+        fs::write(&file, &data).unwrap();
+
+        let expected = format!("{:x}", Sha256::digest(&data));
+
+        assert_eq!(compute_file_hash(&file).unwrap(), expected);
+        // and the reused buffer must not leak the previous file's bytes into a smaller one
+        let small = dir.path().join("small.bin");
+        fs::write(&small, b"abc").unwrap();
+        assert_eq!(
+            compute_file_hash(&small).unwrap(),
+            format!("{:x}", Sha256::digest(b"abc"))
         );
     }
 
@@ -188,162 +142,44 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // compute_directory_hash
+    // directory_hash
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_compute_directory_hash_empty_dir_produces_empty_hash() {
-        let conn = open_test_db();
-        let dir = tempdir().unwrap();
-        let files_by_dir = HashMap::new();
-
-        compute_directory_hash(&conn, dir.path(), &files_by_dir).unwrap();
-
-        let records = directories_with_hash(&conn, EMPTY_DIR_HASH).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].size, 0);
+    fn child(name: &str, hash: &str, size: u64) -> (String, String, u64) {
+        (name.to_string(), hash.to_string(), size)
     }
 
     #[test]
-    fn test_compute_directory_hash_deterministic() {
-        // Same inputs in two independent DBs must produce the same hash.
-        let dir = tempdir().unwrap();
-        let mut files_by_dir = HashMap::new();
-        files_by_dir.insert(
-            dir.path().to_path_buf(),
-            vec![
-                scan::FileEntry {
-                    path: dir.path().join("a.txt").to_str().unwrap().to_string(),
-                    hash: "hash_a".to_string(),
-                    size: 10,
-                },
-                scan::FileEntry {
-                    path: dir.path().join("b.txt").to_str().unwrap().to_string(),
-                    hash: "hash_b".to_string(),
-                    size: 20,
-                },
-            ],
-        );
-
-        let conn1 = open_test_db();
-        compute_directory_hash(&conn1, dir.path(), &files_by_dir).unwrap();
-        let hash1: String = conn1
-            .query_row("SELECT hash FROM directories LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-
-        let conn2 = open_test_db();
-        compute_directory_hash(&conn2, dir.path(), &files_by_dir).unwrap();
-        let hash2: String = conn2
-            .query_row("SELECT hash FROM directories LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-
-        assert_eq!(hash1, hash2);
+    fn test_directory_hash_of_an_empty_directory_is_the_empty_hash() {
+        assert_eq!(directory_hash(&mut []), (EMPTY_DIR_HASH.to_string(), 0));
     }
 
     #[test]
-    fn test_compute_directory_hash_different_files_different_hash() {
-        let conn1 = open_test_db();
-        let conn2 = open_test_db();
-        let dir = tempdir().unwrap();
-
-        let mut files_a = HashMap::new();
-        files_a.insert(
-            dir.path().to_path_buf(),
-            vec![scan::FileEntry {
-                path: dir.path().join("a.txt").to_str().unwrap().to_string(),
-                hash: "hash_a".to_string(),
-                size: 10,
-            }],
-        );
-        let mut files_b = HashMap::new();
-        files_b.insert(
-            dir.path().to_path_buf(),
-            vec![scan::FileEntry {
-                path: dir.path().join("a.txt").to_str().unwrap().to_string(),
-                hash: "hash_different".to_string(),
-                size: 10,
-            }],
-        );
-
-        compute_directory_hash(&conn1, dir.path(), &files_a).unwrap();
-        compute_directory_hash(&conn2, dir.path(), &files_b).unwrap();
-
-        let hash1: String = conn1
-            .query_row("SELECT hash FROM directories LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        let hash2: String = conn2
-            .query_row("SELECT hash FROM directories LIMIT 1", [], |r| r.get(0))
-            .unwrap();
-        assert_ne!(hash1, hash2);
+    fn test_directory_hash_known_value() {
+        // the stored format is `name:hash\n` per child, in name order; pinning it keeps
+        // hashes in existing databases valid
+        let (hash, size) = directory_hash(&mut [child("a.txt", "h1", 10), child("b", "h2", 20)]);
+        assert_eq!(hash, format!("{:x}", Sha256::digest(b"a.txt:h1\nb:h2\n")));
+        assert_eq!(size, 30);
     }
 
     #[test]
-    fn test_compute_directory_hash_ignores_grandchildren() {
-        // A grandchild dir should NOT affect the parent's hash — only immediate children do.
-        let conn1 = open_test_db();
-        let conn2 = open_test_db();
-        let dir = tempdir().unwrap();
-        let child = dir.path().join("child");
-        let grandchild = child.join("grandchild");
-
-        let files_by_dir = HashMap::new();
-
-        // conn1: child dir only
-        upsert_directory(&conn1, &child, "child_hash", 50).unwrap();
-        compute_directory_hash(&conn1, dir.path(), &files_by_dir).unwrap();
-
-        // conn2: child dir + grandchild dir (grandchild should not change parent hash)
-        upsert_directory(&conn2, &child, "child_hash", 50).unwrap();
-        upsert_directory(&conn2, &grandchild, "grandchild_hash", 25).unwrap();
-        compute_directory_hash(&conn2, dir.path(), &files_by_dir).unwrap();
-
-        let hash1: String = conn1
-            .query_row(
-                "SELECT hash FROM directories WHERE path = ?1",
-                rusqlite::params![dir.path().to_str().unwrap()],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let hash2: String = conn2
-            .query_row(
-                "SELECT hash FROM directories WHERE path = ?1",
-                rusqlite::params![dir.path().to_str().unwrap()],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            hash1, hash2,
-            "grandchild should not affect parent directory hash"
-        );
+    fn test_directory_hash_does_not_depend_on_the_order_children_are_given() {
+        let a = directory_hash(&mut [child("a", "h1", 1), child("b", "h2", 2)]);
+        let b = directory_hash(&mut [child("b", "h2", 2), child("a", "h1", 1)]);
+        assert_eq!(a, b);
     }
 
     #[test]
-    fn test_compute_directory_hash_size_is_sum_of_children() {
-        let conn = open_test_db();
-        let dir = tempdir().unwrap();
+    fn test_directory_hash_changes_with_content_and_with_names() {
+        let base = directory_hash(&mut [child("a.txt", "h1", 10)]);
+        assert_ne!(base, directory_hash(&mut [child("a.txt", "different", 10)]));
+        assert_ne!(base, directory_hash(&mut [child("renamed.txt", "h1", 10)]));
+    }
 
-        let mut files_by_dir = HashMap::new();
-        files_by_dir.insert(
-            dir.path().to_path_buf(),
-            vec![
-                scan::FileEntry {
-                    path: dir.path().join("a.txt").to_str().unwrap().to_string(),
-                    hash: "h1".to_string(),
-                    size: 100,
-                },
-                scan::FileEntry {
-                    path: dir.path().join("b.txt").to_str().unwrap().to_string(),
-                    hash: "h2".to_string(),
-                    size: 200,
-                },
-            ],
-        );
-
-        compute_directory_hash(&conn, dir.path(), &files_by_dir).unwrap();
-
-        let size: i64 = conn
-            .query_row("SELECT size FROM directories LIMIT 1", [], |r| r.get(0))
-            .unwrap();
+    #[test]
+    fn test_directory_hash_size_is_the_sum_of_children() {
+        let (_, size) = directory_hash(&mut [child("a", "h1", 100), child("b", "h2", 200)]);
         assert_eq!(size, 300);
     }
 }

@@ -1,5 +1,5 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::time::SystemTime;
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -86,14 +86,64 @@ pub fn init_database(path: &Path) -> Result<Connection> {
 // File records
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if the file at `path` is not in the DB, or its stored
-/// modified timestamp differs from `modified`.
-pub fn should_update_file(conn: &Connection, path: &Path, modified: SystemTime) -> Result<bool> {
-    let actual = modified.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() as i64;
-    match get_file(conn, path)? {
-        None => Ok(true),
-        Some(rec) => Ok(actual != rec.modified),
+/// The range of paths strictly below `root`: `start <= path < end`. Because `/` sorts just
+/// before `0`, this is exact (a root `/a/b` never matches `/a/bc/x`) and, unlike `LIKE`, can
+/// use the primary-key index and does not treat `_` or `%` in names as wildcards.
+fn subtree_bounds(root: &str) -> (String, String) {
+    let sep = std::path::MAIN_SEPARATOR;
+    let bare = root.trim_end_matches(sep);
+    let end = char::from_u32(sep as u32 + 1).unwrap_or('\u{10FFFF}');
+    (format!("{bare}{sep}"), format!("{bare}{end}"))
+}
+
+/// Every file record at or below `root`, keyed by path. One indexed range query.
+pub fn files_under(conn: &Connection, root: &str) -> Result<HashMap<String, FileRecord>> {
+    let (start, end) = subtree_bounds(root);
+    let mut stmt = conn.prepare(
+        "SELECT path, hash, size, modified FROM files WHERE path >= ?1 AND path < ?2",
+    )?;
+    let rows = stmt.query_map(params![start, end], |row| {
+        Ok(FileRecord {
+            path: row.get(0)?,
+            hash: row.get(1)?,
+            size: row.get(2)?,
+            modified: row.get(3)?,
+        })
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let record = row?;
+        map.insert(record.path.clone(), record);
     }
+    Ok(map)
+}
+
+/// Insert or replace many file records in one transaction (one commit, one fsync).
+pub fn upsert_files_batch(conn: &Connection, rows: &[(String, String, i64, i64)]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO files (path, hash, size, modified) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (path, hash, size, modified) in rows {
+            stmt.execute(params![path, hash, size, modified])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Delete the file records with exactly these paths, in one transaction.
+pub fn delete_files(conn: &Connection, paths: &[String]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM files WHERE path = ?1")?;
+        for path in paths {
+            stmt.execute(params![path])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Fetch a single file record by path; returns `None` if not found.
@@ -230,59 +280,6 @@ pub fn update_file_hash(conn: &Connection, path: &Path, hash: &str) -> Result<()
 }
 
 // ---------------------------------------------------------------------------
-// Stale-file tracking  (requires the `visited_files` temp table)
-// ---------------------------------------------------------------------------
-
-/// Create (if absent) and clear the `visited_files` temp table.
-/// Call once at the start of each scan.
-pub fn init_visited_files(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS visited_files (path TEXT PRIMARY KEY);
-         DELETE FROM visited_files;",
-    )?;
-    Ok(())
-}
-
-/// Record that `path` was seen during the current scan.
-pub fn mark_visited(conn: &Connection, path: &str) -> Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO visited_files (path) VALUES (?1)",
-        params![path],
-    )?;
-    Ok(())
-}
-
-/// Count files in the DB under `root_prefix` that were not seen in this scan.
-/// `root_prefix` should be the root path string (no trailing slash needed).
-pub fn stale_file_count(conn: &Connection, root_prefix: &str) -> Result<i64> {
-    let sep = std::path::MAIN_SEPARATOR;
-    let pattern = format!("{}{}%", root_prefix.trim_end_matches(sep), sep);
-    let count = conn.query_row(
-        "SELECT COUNT(*) FROM files
-            LEFT JOIN visited_files ON files.path = visited_files.path
-            WHERE files.path LIKE ?1 AND visited_files.path IS NULL",
-        params![pattern],
-        |row| row.get(0),
-    )?;
-    Ok(count)
-}
-
-/// Delete all files under `root_prefix` that were not seen in this scan.
-pub fn delete_stale_files(conn: &Connection, root_prefix: &str) -> Result<()> {
-    let sep = std::path::MAIN_SEPARATOR;
-    let pattern = format!("{}{}%", root_prefix.trim_end_matches(sep), sep);
-    conn.execute(
-        "DELETE FROM files WHERE path LIKE ?1 AND path IN (
-            SELECT files.path FROM files
-            LEFT JOIN visited_files ON files.path = visited_files.path
-            WHERE files.path LIKE ?1 AND visited_files.path IS NULL
-        )",
-        params![pattern],
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Directory records
 // ---------------------------------------------------------------------------
 
@@ -296,29 +293,51 @@ pub fn all_directory_paths(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-/// Return the immediate child directories of `dir_path` stored in the DB.
-/// "Immediate" means exactly one level deeper — no grandchildren.
-pub fn child_directories(conn: &Connection, dir_path: &Path) -> Result<Vec<DirRecord>> {
-    let path_str = utils::path_to_str(dir_path)?;
-    let sep = std::path::MAIN_SEPARATOR;
-    let bare_path = path_str.trim_end_matches(sep);
-    let child_pattern = format!("{bare_path}{sep}%");
-    let grandchild_pattern = format!("{bare_path}{sep}%{sep}%");
+/// Every directory record at or below `root` (including `root` itself), as path ->
+/// (hash, size). One indexed range query.
+pub fn directories_under(conn: &Connection, root: &str) -> Result<HashMap<String, (String, i64)>> {
+    let (start, end) = subtree_bounds(root);
+    let bare = root.trim_end_matches(std::path::MAIN_SEPARATOR);
     let mut stmt = conn.prepare(
-        "SELECT path, hash, size FROM directories
-            WHERE path LIKE ?1
-            AND path NOT LIKE ?2",
+        "SELECT path, hash, size FROM directories WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
     )?;
-    let rows = stmt
-        .query_map(params![child_pattern, grandchild_pattern], |row| {
-            Ok(DirRecord {
-                path: row.get(0)?,
-                hash: row.get(1)?,
-                size: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let rows = stmt.query_map(params![bare, start, end], |row| {
+        Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (path, value) = row?;
+        map.insert(path, value);
+    }
+    Ok(map)
+}
+
+/// Insert or replace many directory records in one transaction.
+pub fn upsert_directories_batch(conn: &Connection, rows: &[(String, String, i64)]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO directories (path, hash, size) VALUES (?1, ?2, ?3)",
+        )?;
+        for (path, hash, size) in rows {
+            stmt.execute(params![path, hash, size])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Delete the directory records with exactly these paths, in one transaction.
+pub fn delete_directories(conn: &Connection, paths: &[String]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM directories WHERE path = ?1")?;
+        for path in paths {
+            stmt.execute(params![path])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Return all directory records with the given hash, ordered by path.
@@ -361,6 +380,7 @@ pub fn duplicate_directory_groups(conn: &Connection) -> Result<Vec<DuplicateGrou
 }
 
 /// Insert or replace a directory record.
+#[cfg(test)]
 pub fn upsert_directory(conn: &Connection, path: &Path, hash: &str, size: i64) -> Result<()> {
     let path_str = utils::path_to_str(path)?;
     conn.execute(
@@ -421,7 +441,6 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::path::Path;
-    use std::time::{Duration, SystemTime};
 
     fn open_test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -453,34 +472,6 @@ mod tests {
             params![path, hash, size],
         )
         .unwrap();
-    }
-
-    // -----------------------------------------------------------------------
-    // should_update_file
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_should_update_file_not_in_db() {
-        let conn = open_test_db();
-        let modified = SystemTime::now();
-        assert!(should_update_file(&conn, Path::new("/new/file.txt"), modified).unwrap());
-    }
-
-    #[test]
-    fn test_should_update_file_same_timestamp() {
-        let conn = open_test_db();
-        let secs = 1_000_000i64;
-        insert_file_raw(&conn, "/f.txt", "abc", 100, secs);
-        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64);
-        assert!(!should_update_file(&conn, Path::new("/f.txt"), modified).unwrap());
-    }
-
-    #[test]
-    fn test_should_update_file_different_timestamp() {
-        let conn = open_test_db();
-        insert_file_raw(&conn, "/f.txt", "abc", 100, 1_000_000);
-        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
-        assert!(should_update_file(&conn, Path::new("/f.txt"), modified).unwrap());
     }
 
     // -----------------------------------------------------------------------
@@ -638,85 +629,71 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Stale file tracking
+    // Subtree queries and batch writes
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_stale_file_count_all_visited() {
-        let conn = open_test_db();
-        insert_file_raw(&conn, "/root/a.txt", "h1", 10, 1);
-        insert_file_raw(&conn, "/root/b.txt", "h2", 10, 2);
-        init_visited_files(&conn).unwrap();
-        mark_visited(&conn, "/root/a.txt").unwrap();
-        mark_visited(&conn, "/root/b.txt").unwrap();
-        assert_eq!(stale_file_count(&conn, "/root").unwrap(), 0);
-    }
-
-    #[test]
-    fn test_stale_file_count_one_missing() {
+    fn test_files_under_is_an_exact_prefix_not_a_wildcard() {
         let conn = open_test_db();
         insert_file_raw(&conn, &p("/root/a.txt"), "h1", 10, 1);
-        insert_file_raw(&conn, &p("/root/b.txt"), "h2", 10, 2);
-        init_visited_files(&conn).unwrap();
-        mark_visited(&conn, &p("/root/a.txt")).unwrap();
-        // b.txt not visited → stale
-        assert_eq!(stale_file_count(&conn, &p("/root")).unwrap(), 1);
+        insert_file_raw(&conn, &p("/root/sub/b.txt"), "h2", 10, 2);
+        // siblings that a LIKE pattern or a plain prefix match would wrongly include
+        insert_file_raw(&conn, &p("/root2/c.txt"), "h3", 10, 3);
+        insert_file_raw(&conn, &p("/rootX/d.txt"), "h4", 10, 4);
+        insert_file_raw(&conn, &p("/my_dir/e.txt"), "h5", 10, 5);
+        insert_file_raw(&conn, &p("/myXdir/f.txt"), "h6", 10, 6);
+
+        let root: Vec<String> = {
+            let mut v: Vec<String> = files_under(&conn, &p("/root")).unwrap().into_keys().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(root, vec![p("/root/a.txt"), p("/root/sub/b.txt")]);
+
+        let underscore = files_under(&conn, &p("/my_dir")).unwrap();
+        assert_eq!(underscore.len(), 1);
+        assert!(underscore.contains_key(&p("/my_dir/e.txt")));
+        let record = &files_under(&conn, &p("/root")).unwrap()[&p("/root/a.txt")];
+        assert_eq!((record.hash.as_str(), record.size, record.modified), ("h1", 10, 1));
     }
 
     #[test]
-    fn test_stale_file_count_ignores_other_roots() {
+    fn test_directories_under_includes_the_root_itself() {
         let conn = open_test_db();
-        insert_file_raw(&conn, "/root/a.txt", "h1", 10, 1);
-        insert_file_raw(&conn, "/other/b.txt", "h2", 10, 2);
-        init_visited_files(&conn).unwrap();
-        mark_visited(&conn, "/root/a.txt").unwrap();
-        // /other/b.txt is under a different root — not counted as stale for /root
-        assert_eq!(stale_file_count(&conn, "/root").unwrap(), 0);
+        insert_dir_raw(&conn, &p("/root"), "hr", 3);
+        insert_dir_raw(&conn, &p("/root/child"), "hc", 2);
+        insert_dir_raw(&conn, &p("/root2"), "h2", 1);
+
+        let dirs = directories_under(&conn, &p("/root")).unwrap();
+
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[&p("/root")], ("hr".to_string(), 3));
+        assert_eq!(dirs[&p("/root/child")], ("hc".to_string(), 2));
     }
 
     #[test]
-    fn test_delete_stale_files() {
+    fn test_batch_upserts_replace_existing_rows_and_deletes_remove_exact_paths() {
         let conn = open_test_db();
-        insert_file_raw(&conn, &p("/root/keep.txt"), "h1", 10, 1);
-        insert_file_raw(&conn, &p("/root/gone.txt"), "h2", 10, 2);
-        init_visited_files(&conn).unwrap();
-        mark_visited(&conn, &p("/root/keep.txt")).unwrap();
+        insert_file_raw(&conn, "/f1", "old", 1, 1);
+        upsert_files_batch(
+            &conn,
+            &[
+                ("/f1".to_string(), "new".to_string(), 5, 9),
+                ("/f2".to_string(), "h2".to_string(), 6, 8),
+            ],
+        )
+        .unwrap();
+        assert_eq!(get_file(&conn, Path::new("/f1")).unwrap().unwrap().hash, "new");
+        assert!(get_file(&conn, Path::new("/f2")).unwrap().is_some());
 
-        delete_stale_files(&conn, &p("/root")).unwrap();
+        upsert_directories_batch(&conn, &[("/d".to_string(), "hd".to_string(), 7)]).unwrap();
+        assert_eq!(directories_under(&conn, "/d").unwrap()["/d"], ("hd".to_string(), 7));
 
-        assert!(get_file(&conn, Path::new(&p("/root/keep.txt")))
-            .unwrap()
-            .is_some());
-        assert_eq!(get_file(&conn, Path::new(&p("/root/gone.txt"))).unwrap(), None);
-    }
-
-    // -----------------------------------------------------------------------
-    // -----------------------------------------------------------------------
-    // child_directories
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_child_directories_none() {
-        let conn = open_test_db();
-        let kids = child_directories(&conn, Path::new("/root")).unwrap();
-        assert!(kids.is_empty());
-    }
-
-    #[test]
-    fn test_child_directories_returns_immediate_only() {
-        let conn = open_test_db();
-        insert_dir_raw(&conn, &p("/root/child"), "hc", 10);
-        insert_dir_raw(&conn, &p("/root/child/grandchild"), "hg", 5);
-        insert_dir_raw(&conn, &p("/root/other"), "ho", 8);
-        insert_dir_raw(&conn, &p("/unrelated"), "hu", 1);
-
-        let kids = child_directories(&conn, Path::new(&p("/root"))).unwrap();
-        let paths: Vec<&str> = kids.iter().map(|r| r.path.as_str()).collect();
-        // Only immediate children, not grandchild or unrelated
-        assert!(paths.contains(&p("/root/child").as_str()));
-        assert!(paths.contains(&p("/root/other").as_str()));
-        assert!(!paths.contains(&p("/root/child/grandchild").as_str()));
-        assert!(!paths.contains(&p("/unrelated").as_str()));
+        delete_files(&conn, &["/f1".to_string()]).unwrap();
+        delete_directories(&conn, &["/d".to_string()]).unwrap();
+        assert_eq!(get_file(&conn, Path::new("/f1")).unwrap(), None);
+        assert!(get_file(&conn, Path::new("/f2")).unwrap().is_some());
+        assert!(directories_under(&conn, "/d").unwrap().is_empty());
     }
 
     // -----------------------------------------------------------------------

@@ -6,7 +6,7 @@ A Rust command-line application that scans directories, computes hashes for file
 
 - **File Hashing**: Computes SHA-256 hashes for all files in specified directories
 - **Directory Hashing**: Computes hashes for directories based on their immediate children (files and subdirectories), enabling whole-tree duplicate detection
-- **Incremental Updates**: Avoids recalculation by checking file modification times — only rehashes files that have changed
+- **Incremental Updates**: Avoids recalculation by checking each file's size and modification time — only rehashes files that have changed. A rescan of an unchanged tree costs about one `stat` per file (1.4 million files in under four minutes on a spinning disk, essentially the disk's own metadata speed)
 - **SQLite Storage**: Stores all hash data with full paths and modification times in a SQLite database
 - **Stale Entry Cleanup**: Detects files in the database that no longer exist on disk and offers to remove them
 - **Duplicate Detection**:
@@ -165,10 +165,10 @@ Nothing in the file is trusted. Every entry is re-verified against the files on 
 
 ## How It Works
 
-1. **File Scanning**: Walks all specified directories, computing SHA-256 hashes for each file. Progress is shown as a single overwriting line.
-2. **Change Detection**: Before hashing, checks the modification time against the database to skip files that haven't changed.
-3. **Stale Cleanup**: After scanning, detects any paths in the database that were not seen on disk, and offers to remove them.
-4. **Directory Hashing**: For each directory, computes a hash based on the names and hashes of its immediate children (files and subdirectories), sorted alphabetically for repeatability. This is done bottom-up so parent hashes incorporate subtree changes.
+1. **File Scanning**: Walks each specified directory once, computing SHA-256 hashes for new or changed files. Progress is shown as a single overwriting line (`N/~total`, the total being the number of files the database already knew). On Linux, entries are visited in inode order, which is much faster on spinning disks.
+2. **Change Detection**: The records already in the database under the directory are loaded in one query and compared in memory; a file whose size and modification time match keeps its stored hash.
+3. **Stale Cleanup**: Whatever is left over in the database was not seen on disk. Files are reported and you are offered their removal (along with their directory records); directories that vanished without leaving any recorded file are cleaned up silently.
+4. **Directory Hashing**: For each directory, computes a hash based on the names and hashes of its immediate children (files and subdirectories), sorted alphabetically for repeatability. This is done bottom-up in memory so parent hashes incorporate subtree changes, and only rows that actually changed are written, in batched transactions.
 5. **Duplicate Detection**: Groups files or directories by hash; reports groups with more than one member, sorted by size.
 6. **Interactive Deletion**: With `--delete`, presents each duplicate group and prompts for which copy to keep. Requires typing the full directory path to confirm — no accidental deletions. Removes deleted paths from the database immediately.
 
@@ -177,9 +177,9 @@ Nothing in the file is trusted. Every entry is re-verified against the files on 
 The codebase is split into modules primarily to keep each piece independently testable. Functions that interact with the database, filesystem, and user all have different testing needs, so separating them means tests can be focused and avoid side effects.
 
 - **`main.rs`**: CLI argument parsing (`clap`) and top-level orchestration only. Also contains `build_scan_list`, which determines scan order (canon directory always first).
-- **`db.rs`**: Database setup (`setup_schema`, `init_database`) and the `should_update_file` query. Isolated here so tests can use an in-memory SQLite connection without touching the filesystem.
-- **`hashing.rs`**: Hashing operations — `path_to_str`, `count_files`, `compute_file_hash`, and `compute_directory_hash`. Named for its primary responsibility rather than the filesystem, since `compute_directory_hash` also reads from the `directories` table. These are straightforward to test with temporary directories.
-- **`scan.rs`**: `scan_directory` ties `db` and `hashing` together — it walks the directory tree, hashes new/changed files, tracks visited paths for stale detection, and triggers the bottom-up directory hash pass. Tested with temp directories and in-memory databases.
+- **`db.rs`**: Database setup (`setup_schema`, `init_database`), bulk subtree queries (`files_under`, `directories_under`, which use the primary-key index rather than `LIKE`) and batched writes. Isolated here so tests can use an in-memory SQLite connection without touching the filesystem.
+- **`hashing.rs`**: `compute_file_hash` and `directory_hash`, a pure function of a directory's children, so directory hashes can be computed in memory and tested without a database.
+- **`scan.rs`**: `scan_directory` ties `db` and `hashing` together — it walks the tree once, hashes new/changed files, compares everything against the database in memory, computes directory hashes bottom-up, and writes only what changed in batched transactions. Tested with temp directories and in-memory databases.
 - **`duplicates.rs`**: `find_duplicate_files` and `find_duplicate_directories` query the database for hash collisions and handle interactive deletion. Tested by seeding an in-memory database directly, so no filesystem scanning is needed.
 - **`plan.rs`**: The `--plan` analysis. Works on in-memory file rows (no database or filesystem), so it is tested with synthetic trees, including an independent replay that checks nothing in a plan can lose content.
 - **`apply.rs`**: The `--apply` step. Parses a plan file strictly, re-verifies every entry against the files on disk (never trusting the plan), then carries it out. Tested with temporary directories, including a full plan → apply round trip.

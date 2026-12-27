@@ -4,24 +4,25 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::{apply, db, duplicates, file_system, hashing, merge, photos, plan, scan, similar, utils};
+use crate::{apply, db, duplicates, file_system, merge, photos, plan, scan, similar, utils};
 
 // ---------------------------------------------------------------------------
 // Scan progress
 // ---------------------------------------------------------------------------
 
 pub fn scan_progress(processed: usize, total: usize, file_name: &str) {
+    // `total` is only an estimate (the files the database already knew), so it is shown as
+    // one, and dropped when the scan has outgrown it or there was nothing to estimate from.
     // \r - return to start of line; \x1B[K - clear to end of line
-    print!("\r\x1B[K{}/{} - {}", processed, total, file_name);
+    if total >= processed && total > 0 {
+        print!("\r\x1B[K{}/~{} - {}", processed, total, file_name);
+    } else {
+        print!("\r\x1B[K{} - {}", processed, file_name);
+    }
     let _ = io::stdout().flush();
 }
 
-pub fn show_checking_stale() {
-    println!("\nChecking for stale database entries (this may take several minutes for large directories)...");
-    let _ = io::stdout().flush();
-}
-
-pub fn prompt_delete_stale(stale_count: i64, root: &Path) -> Result<bool> {
+pub fn prompt_delete_stale(stale_count: usize, root: &Path) -> Result<bool> {
     println!(
         "\n{} file(s) in the database no longer exist on disk under {:?}.",
         stale_count, root
@@ -33,7 +34,7 @@ pub fn prompt_delete_stale(stale_count: i64, root: &Path) -> Result<bool> {
     Ok(line.trim().eq_ignore_ascii_case("y"))
 }
 
-pub fn show_deleted_stale(count: i64) {
+pub fn show_deleted_stale(count: usize) {
     println!("Deleted {} stale file(s) from the database.", count);
 }
 
@@ -44,14 +45,6 @@ pub fn show_skipped_stale() {
 // ---------------------------------------------------------------------------
 // Main-level progress / section headers
 // ---------------------------------------------------------------------------
-
-pub fn show_counting_files(dir: &Path) {
-    println!("Counting files in directory: {:?}", dir);
-}
-
-pub fn show_file_count(count: usize) {
-    println!("Found {} files to process", count);
-}
 
 pub fn show_scanning_dir(dir: &Path) {
     println!("Scanning directory: {:?}", dir);
@@ -71,25 +64,24 @@ pub fn run_scan(conn: &Connection, directories: &[&Path], skip_canon: Option<&Pa
             );
             continue;
         }
-        show_counting_files(directory);
-        let total_files = hashing::count_files(directory)?;
-        show_file_count(total_files);
         show_scanning_dir(directory);
-        let result =
-            scan::scan_directory(conn, directory, total_files, |processed, total, name| {
-                scan_progress(processed, total, name);
-            })?;
+        let result = scan::scan_directory(conn, directory, |processed, total, name| {
+            scan_progress(processed, total, name);
+        })?;
         total_invalid_paths += result.invalid_paths;
         show_scan_newline();
-        if result.stale_count > 0 {
-            show_checking_stale();
-            let root = std::path::Path::new(&result.root_str);
-            if prompt_delete_stale(result.stale_count, root)? {
-                db::delete_stale_files(conn, &result.root_str)?;
-                show_deleted_stale(result.stale_count);
+        show_scan_summary(&result);
+        if !result.stale_files.is_empty() {
+            if prompt_delete_stale(result.stale_files.len(), directory)? {
+                db::delete_files(conn, &result.stale_files)?;
+                db::delete_directories(conn, &result.stale_dirs)?;
+                show_deleted_stale(result.stale_files.len());
             } else {
                 show_skipped_stale();
             }
+        } else if !result.stale_dirs.is_empty() {
+            // only folders that no longer exist and held no recorded files
+            db::delete_directories(conn, &result.stale_dirs)?;
         }
     }
     if total_invalid_paths > 0 {
@@ -105,6 +97,16 @@ pub fn run_scan(conn: &Connection, directories: &[&Path], skip_canon: Option<&Pa
 
 pub fn show_scan_newline() {
     println!(); // blank line after progress bar
+}
+
+pub fn show_scan_summary(result: &scan::ScanResult) {
+    println!(
+        "Scanned {} files in {:.1}s: {} hashed, {} unchanged.",
+        result.hashed + result.unchanged,
+        result.elapsed.as_secs_f64(),
+        result.hashed,
+        result.unchanged
+    );
 }
 
 // ---------------------------------------------------------------------------

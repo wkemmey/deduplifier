@@ -1196,7 +1196,7 @@ REVIEW
         write(root, "other/proj/Gemfile", "gems2");
         write(root, "other/proj/vendor/gems/g.rb", "g");
 
-        scan::scan_directory(&conn, root, 0, |_, _, _| ()).unwrap();
+        scan::scan_directory(&conn, root, |_, _, _| ()).unwrap();
         let rows: Vec<plan::FileRow> = db::all_files(&conn)
             .unwrap()
             .into_iter()
