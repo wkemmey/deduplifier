@@ -1,12 +1,13 @@
+use std::collections::HashSet;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use walkdir::WalkDir;
 
-use crate::{db, file_system, hashing, utils};
+use crate::{db, file_system, hashing, labels, utils};
 
 // ---------------------------------------------------------------------------
 // Known media extensions (lowercase)
@@ -31,18 +32,33 @@ pub enum SortEvent<'a> {
     FileCount(usize),
     Duplicate(&'a Path),
     Moved(&'a Path, &'a Path),
+    /// An already-sorted copy was moved to a more informative folder and/or file name.
+    Relabeled(&'a Path, &'a Path),
 }
 
 pub struct SortStats {
     pub moved: usize,
     pub skipped: usize,
     pub deleted_dups: usize,
+    pub relabeled: usize,
 }
 
-pub fn sort_root(
+#[derive(Default)]
+pub struct SortOptions {
+    /// Keep the descriptive folder name a photo came from as a subfolder of its date
+    /// folder (`YYYY/YYYY-MM/YYYY-MM-DD/maine_vacation/`), and treat identical content
+    /// anywhere under canon as a duplicate, keeping the more informative label and name.
+    pub labels: bool,
+}
+
+/// Written at the root of canon: which original folder each labeled date folder came from.
+pub const CATALOG_FILE: &str = "albums_catalog.txt";
+
+pub fn sort_root_opts(
     conn: &Connection,
     root: &Path,
     canon: &Path,
+    options: &SortOptions,
     on_event: &mut impl FnMut(SortEvent<'_>),
 ) -> Result<SortStats> {
     let dest_root = canon;
@@ -60,17 +76,52 @@ pub fn sort_root(
     let mut moved = 0usize;
     let mut skipped = 0usize;
     let mut deleted_dups = 0usize;
+    let mut relabeled = 0usize;
+
+    let label_roots = vec![utils::path_to_str(root)?.to_string()];
+    let mut catalog = options.labels.then(|| Catalog::open(canon));
 
     for src in &files {
         let date = photo_date(src)?;
-        let dest_dir = dest_root
+        let src_label = if options.labels {
+            utils::path_to_str(src)
+                .ok()
+                .and_then(|s| labels::label_for_file(s, &label_roots))
+        } else {
+            None
+        };
+        let mut dest_dir = dest_root
             .join(format!("{:04}", date.0))
             .join(format!("{:04}-{:02}", date.0, date.1))
             .join(format!("{:04}-{:02}-{:02}", date.0, date.1, date.2));
+        if let Some(label) = &src_label {
+            dest_dir = dest_dir.join(label);
+        }
 
         if let Some(src_parent) = src.parent() {
             if src_parent == dest_dir {
                 skipped += 1;
+                continue;
+            }
+        }
+
+        if options.labels {
+            if let Some(existing) = find_existing_copy(conn, src, dest_root)? {
+                let kept = upgrade_existing(conn, &existing, dest_root, src_label.as_deref(), src, on_event)?;
+                if kept != existing {
+                    relabeled += 1;
+                }
+                if let (Some(catalog), Some(_), Some(original)) =
+                    (catalog.as_mut(), &src_label, src.parent())
+                {
+                    if let Some(folder) = kept.parent() {
+                        catalog.record(folder, original)?;
+                    }
+                }
+                on_event(SortEvent::Duplicate(src));
+                file_system::delete_file(src)?;
+                db::remove_file(conn, src)?;
+                deleted_dups += 1;
                 continue;
             }
         }
@@ -85,10 +136,16 @@ pub fn sort_root(
                 deleted_dups += 1;
             }
             DestResult::Path(dest) => {
+                let original = src.parent().map(Path::to_path_buf);
                 file_system::move_file(src, &dest)?;
                 on_event(SortEvent::Moved(src, &dest));
                 db::move_file(conn, src, &dest)?;
                 moved += 1;
+                if let (Some(catalog), Some(_), Some(original)) =
+                    (catalog.as_mut(), &src_label, original)
+                {
+                    catalog.record(&dest_dir, &original)?;
+                }
             }
         }
     }
@@ -99,7 +156,157 @@ pub fn sort_root(
         moved,
         skipped,
         deleted_dups,
+        relabeled,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Labels: duplicates anywhere under canon, and the catalog
+// ---------------------------------------------------------------------------
+
+/// Another copy of `src`'s content that is already filed under `canon`.
+fn find_existing_copy(conn: &Connection, src: &Path, canon: &Path) -> Result<Option<PathBuf>> {
+    let hash = hashing::compute_file_hash(src)
+        .with_context(|| format!("hashing {}", src.display()))?;
+    for record in db::files_with_hash(conn, &hash)? {
+        let path = PathBuf::from(&record.path);
+        if path != src && path.starts_with(canon) && path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// `existing` is a copy of `src` already in the date hierarchy under `canon`. If `src` came
+/// from a more informative folder, or has a more informative file name, move `existing` to
+/// the better folder and/or rename it. Returns where the surviving copy now is.
+fn upgrade_existing(
+    conn: &Connection,
+    existing: &Path,
+    canon: &Path,
+    src_label: Option<&str>,
+    src: &Path,
+    on_event: &mut impl FnMut(SortEvent<'_>),
+) -> Result<PathBuf> {
+    let Ok(relative) = existing.strip_prefix(canon) else {
+        return Ok(existing.to_path_buf());
+    };
+    let parts: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    // Only files in the date hierarchy: YYYY/YYYY-MM/YYYY-MM-DD[/label]/file
+    let in_date_hierarchy = matches!(parts.len(), 4 | 5)
+        && parts[0].len() == 4
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1].starts_with(&parts[0])
+        && parts[2].starts_with(&parts[1]);
+    if !in_date_hierarchy {
+        return Ok(existing.to_path_buf());
+    }
+
+    let existing_label = (parts.len() == 5).then(|| parts[3].clone());
+    let best_label = labels::prefer_label(existing_label.clone(), src_label.map(str::to_string));
+    let existing_name = parts[parts.len() - 1].clone();
+    let src_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&existing_name)
+        .to_string();
+    let stem = |name: &str| {
+        Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name)
+            .to_string()
+    };
+    let new_name = if labels::is_generic_file_stem(&stem(&existing_name))
+        && !labels::is_generic_file_stem(&stem(&src_name))
+    {
+        src_name
+    } else {
+        existing_name.clone()
+    };
+    if best_label == existing_label && new_name == existing_name {
+        return Ok(existing.to_path_buf());
+    }
+
+    let day_dir = canon.join(&parts[0]).join(&parts[1]).join(&parts[2]);
+    let target_dir = match &best_label {
+        Some(label) => day_dir.join(label),
+        None => day_dir,
+    };
+    let target = free_path(&target_dir, &new_name);
+    file_system::move_file(existing, &target)?;
+    db::move_file(conn, existing, &target)?;
+    on_event(SortEvent::Relabeled(existing, &target));
+    if let Some(old_dir) = existing.parent() {
+        // only succeeds if the old label folder is now empty
+        let _ = fs::remove_dir(old_dir);
+    }
+    Ok(target)
+}
+
+/// `dir/name`, or `dir/stem-N.ext` if that is taken.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let plain = dir.join(name);
+    if !plain.exists() {
+        return plain;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    (1..)
+        .map(|n| dir.join(format!("{stem}-{n}{ext}")))
+        .find(|p| !p.exists())
+        .expect("unbounded range")
+}
+
+/// Append-only record of which original folder name each labeled date folder came from,
+/// so a name is not lost when its photos merge into a folder with a different label.
+struct Catalog {
+    path: PathBuf,
+    canon: PathBuf,
+    seen: HashSet<String>,
+}
+
+impl Catalog {
+    fn open(canon: &Path) -> Self {
+        let path = canon.join(CATALOG_FILE);
+        let seen = fs::read_to_string(&path)
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        Catalog {
+            path,
+            canon: canon.to_path_buf(),
+            seen,
+        }
+    }
+
+    fn record(&mut self, dest_dir: &Path, original_dir: &Path) -> Result<()> {
+        let relative = dest_dir.strip_prefix(&self.canon).unwrap_or(dest_dir);
+        let line = format!("{}\t{}", relative.display(), original_dir.display());
+        if !self.seen.insert(line.clone()) {
+            return Ok(());
+        }
+        let is_new = !self.path.exists();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        if is_new {
+            writeln!(file, "# folder under canon<TAB>original folder its photos came from")?;
+        }
+        writeln!(file, "{line}")?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +458,16 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         db::setup_schema(&conn).unwrap();
         conn
+    }
+
+    /// Sorting without labels: the original behaviour.
+    fn sort_root(
+        conn: &Connection,
+        root: &Path,
+        canon: &Path,
+        on_event: &mut impl FnMut(SortEvent<'_>),
+    ) -> Result<SortStats> {
+        sort_root_opts(conn, root, canon, &SortOptions::default(), on_event)
     }
 
     // -- Unit: parse_exif_date -----------------------------------------------
@@ -558,5 +775,125 @@ mod tests {
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jpg"))
             .collect();
         assert_eq!(in_src.len(), 0, "photo should not remain under source root");
+    }
+
+    // -- Labeled sort ---------------------------------------------------------
+
+    /// 2009-01-05 00:00:00 UTC
+    const DAY: u64 = 1231113600;
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn photo(path: &Path, content: &[u8]) {
+        write_file(path, content);
+        set_mtime(path, DAY);
+    }
+
+    fn register(conn: &Connection, path: &Path) {
+        let hash = hashing::compute_file_hash(path).unwrap();
+        let size = fs::metadata(path).unwrap().len() as i64;
+        db::upsert_file(conn, path, &hash, size, 0).unwrap();
+    }
+
+    fn sort_labeled(conn: &Connection, src_root: &Path, canon: &Path) -> SortStats {
+        sort_root_opts(conn, src_root, canon, &SortOptions { labels: true }, &mut |_| ()).unwrap()
+    }
+
+    fn day_dir(canon: &Path) -> PathBuf {
+        canon.join("2009").join("2009-01").join("2009-01-05")
+    }
+
+    fn jpgs(root: &Path) -> Vec<PathBuf> {
+        WalkDir::new(root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jpg"))
+            .map(|e| e.into_path())
+            .collect()
+    }
+
+    #[test]
+    fn test_labels_put_photos_in_a_label_subfolder_and_record_the_original_name() {
+        let dir = tempdir().unwrap();
+        let (src_root, canon) = (dir.path().join("src"), dir.path().join("canon"));
+        fs::create_dir_all(&canon).unwrap();
+        let conn = open_test_db();
+        photo(&src_root.join("Megan's birthday").join("IMG_1.jpg"), b"one");
+        photo(&src_root.join("Pictures").join("IMG_2.jpg"), b"two");
+
+        sort_labeled(&conn, &src_root, &canon);
+
+        assert!(day_dir(&canon).join("megans_birthday").join("IMG_1.jpg").exists());
+        assert!(day_dir(&canon).join("IMG_2.jpg").exists(), "generic folder -> plain date folder");
+        let catalog = fs::read_to_string(canon.join(CATALOG_FILE)).unwrap();
+        assert!(catalog.contains("2009/2009-01/2009-01-05/megans_birthday\t"), "{catalog}");
+        assert!(catalog.contains("Megan's birthday"), "{catalog}");
+    }
+
+    #[test]
+    fn test_duplicate_with_a_better_label_moves_the_existing_copy_there() {
+        let dir = tempdir().unwrap();
+        let (src_root, canon) = (dir.path().join("src"), dir.path().join("canon"));
+        let conn = open_test_db();
+        let existing = day_dir(&canon).join("IMG_1.jpg");
+        photo(&existing, b"same photo");
+        register(&conn, &existing);
+        let incoming = src_root.join("maine vacation").join("IMG_1.jpg");
+        photo(&incoming, b"same photo");
+
+        let stats = sort_labeled(&conn, &src_root, &canon);
+
+        assert_eq!((stats.deleted_dups, stats.relabeled), (1, 1));
+        assert_eq!(jpgs(dir.path()), vec![day_dir(&canon).join("maine_vacation").join("IMG_1.jpg")]);
+    }
+
+    #[test]
+    fn test_duplicate_with_a_more_informative_name_renames_the_existing_copy() {
+        let dir = tempdir().unwrap();
+        let (src_root, canon) = (dir.path().join("src"), dir.path().join("canon"));
+        let conn = open_test_db();
+        let existing = day_dir(&canon).join("IMG_1.jpg");
+        photo(&existing, b"same photo");
+        register(&conn, &existing);
+        photo(&src_root.join("Pictures").join("megan_blowing_candles.jpg"), b"same photo");
+
+        sort_labeled(&conn, &src_root, &canon);
+
+        assert_eq!(jpgs(dir.path()), vec![day_dir(&canon).join("megan_blowing_candles.jpg")]);
+    }
+
+    #[test]
+    fn test_duplicate_never_downgrades_an_existing_label_or_name() {
+        let dir = tempdir().unwrap();
+        let (src_root, canon) = (dir.path().join("src"), dir.path().join("canon"));
+        let conn = open_test_db();
+        let existing = day_dir(&canon).join("maine_vacation").join("cake.jpg");
+        photo(&existing, b"same photo");
+        register(&conn, &existing);
+        photo(&src_root.join("Pictures").join("IMG_1.jpg"), b"same photo");
+
+        let stats = sort_labeled(&conn, &src_root, &canon);
+
+        assert_eq!((stats.deleted_dups, stats.relabeled), (1, 0));
+        assert_eq!(jpgs(dir.path()), vec![existing]);
+    }
+
+    #[test]
+    fn test_labels_are_stable_when_canon_is_sorted_again() {
+        let dir = tempdir().unwrap();
+        let canon = dir.path().join("canon");
+        let conn = open_test_db();
+        photo(&canon.join("trip").join("IMG_1.jpg"), b"one");
+        sort_labeled(&conn, &canon, &canon);
+        let first = jpgs(&canon);
+
+        let stats = sort_labeled(&conn, &canon, &canon);
+
+        assert_eq!(stats.moved, 0);
+        assert_eq!(jpgs(&canon), first);
     }
 }

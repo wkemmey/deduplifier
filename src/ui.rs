@@ -145,11 +145,14 @@ pub fn run_plan(
     std::fs::write(out, plan::render(&result, &roots))?;
 
     println!(
-        "Wrote {}: {} DELETE entries reclaiming {}, {} FAMILY groups protected.",
+        "Wrote {}: {} DELETE, {} MERGE and {} JUNK entries reclaiming {}, {} FAMILY groups protected, {} REVIEW items.",
         out.display(),
         result.deletes.len(),
+        result.merges.len(),
+        result.junk.len(),
         plan::fmt_bytes(result.reclaimable_bytes()),
-        result.families.len()
+        result.families.len(),
+        result.reviews.len()
     );
     println!("Nothing was changed. Review the file; unlisted items are left alone.");
     Ok(())
@@ -799,14 +802,24 @@ pub fn show_sort_moved(src: &Path, dest: &Path) {
     println!("  Moved: {} -> {}", src.display(), dest.display());
 }
 
-pub fn show_sort_summary(moved: usize, skipped: usize, deleted_dups: usize) {
+pub fn show_sort_relabeled(from: &Path, to: &Path) {
+    println!("  Relabeled existing copy: {} -> {}", from.display(), to.display());
+}
+
+pub fn show_sort_summary(moved: usize, skipped: usize, deleted_dups: usize, relabeled: usize) {
     println!(
-        "  Done: {} moved, {} already sorted, {} true duplicates removed.",
-        moved, skipped, deleted_dups
+        "  Done: {} moved, {} already sorted, {} true duplicates removed, {} existing copies relabeled.",
+        moved, skipped, deleted_dups, relabeled
     );
 }
 
-pub fn run_sort_photos(conn: &Connection, directories: &[&Path], canon: &Path, skip_canon: Option<&Path>) -> Result<()> {
+pub fn run_sort_photos(
+    conn: &Connection,
+    directories: &[&Path],
+    canon: &Path,
+    skip_canon: Option<&Path>,
+    options: &photos::SortOptions,
+) -> Result<()> {
     for &root in directories {
         if let Some(sc) = skip_canon {
             if root == sc {
@@ -815,12 +828,13 @@ pub fn run_sort_photos(conn: &Connection, directories: &[&Path], canon: &Path, s
             }
         }
         show_sort_root_header(root);
-        let stats = photos::sort_root(conn, root, canon, &mut |event| match event {
+        let stats = photos::sort_root_opts(conn, root, canon, options, &mut |event| match event {
             photos::SortEvent::FileCount(n) => show_sort_file_count(n),
             photos::SortEvent::Duplicate(src) => show_sort_duplicate(src),
             photos::SortEvent::Moved(src, dest) => show_sort_moved(src, dest),
+            photos::SortEvent::Relabeled(from, to) => show_sort_relabeled(from, to),
         })?;
-        show_sort_summary(stats.moved, stats.skipped, stats.deleted_dups);
+        show_sort_summary(stats.moved, stats.skipped, stats.deleted_dups, stats.relabeled);
     }
     Ok(())
 }

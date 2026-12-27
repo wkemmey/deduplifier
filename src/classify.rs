@@ -1,0 +1,304 @@
+//! File-type classification shared by the planner.
+//!
+//! What matters for consolidation is not the type itself but whether files in a folder
+//! are independent of each other (photos, music, most documents: adding a file can't break
+//! the others) or coupled (a source project: the folder is one unit).
+
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileClass {
+    Media,
+    Document,
+    Source,
+    /// Large or self-contained blobs: disk images, archives, installers, mail stores.
+    Opaque,
+    Other,
+}
+
+impl FileClass {
+    pub const ALL: [FileClass; 5] = [
+        FileClass::Media,
+        FileClass::Document,
+        FileClass::Source,
+        FileClass::Opaque,
+        FileClass::Other,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FileClass::Media => "media",
+            FileClass::Document => "documents",
+            FileClass::Source => "source/build",
+            FileClass::Opaque => "disk images, archives, installers",
+            FileClass::Other => "other",
+        }
+    }
+}
+
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "png", "gif", "bmp", "tif", "tiff", "heic", "heif", "webp", "cr2", "cr3",
+    "nef", "arw", "dng", "orf", "rw2", "srf", "thm", "mov", "mp4", "m4v", "avi", "wmv", "mpg",
+    "mpeg", "3gp", "mts", "m2ts", "mkv", "mod", "mp3", "m4a", "aac", "flac", "wav", "ogg", "wma",
+];
+
+const DOCUMENT_EXTENSIONS: &[&str] = &[
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "rtf", "odt", "ods", "odp", "csv",
+    "pub", "vsd", "vsdx", "md",
+];
+
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rb", "py", "js", "ts", "java", "c", "cpp", "cc", "h", "hpp", "cs", "vb", "php", "pl", "sh",
+    "sql", "html", "htm", "css", "xml", "erb", "asp", "aspx", "ascx", "sln", "csproj", "vbproj",
+    "yml", "yaml", "json", "class", "jar", "pdb", "gem", "rs", "go", "lua",
+];
+
+const OPAQUE_EXTENSIONS: &[&str] = &[
+    "vhd", "vdi", "vmdk", "vmem", "iso", "img", "pst", "ost", "gho", "ghs", "zip", "gz", "tar",
+    "tgz", "7z", "rar", "ipa", "exe", "msi", "dmg", "bak",
+];
+
+/// Housekeeping files that may sit in any folder without changing what the folder is.
+const NEUTRAL_FILE_NAMES: &[&str] = &[
+    "thumbs.db",
+    "desktop.ini",
+    ".ds_store",
+    "picasa.ini",
+    ".picasa.ini",
+    "zbthumbnail.info",
+    "albumartsmall.jpg",
+    "albumart.jpg",
+];
+
+fn extension_lower(path: &str) -> Option<String> {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+}
+
+// ---------------------------------------------------------------------------
+// Projects and junk
+// ---------------------------------------------------------------------------
+
+/// File names (lowercase) that mark the folder holding them as the root of a source project.
+const PROJECT_MARKER_NAMES: &[&str] = &[
+    "makefile", "gemfile", "rakefile", "package.json", "pom.xml", "build.xml", "build.gradle",
+    "cmakelists.txt", "web.config", "global.asax", "manage.py", "setup.py", "cargo.toml",
+    "go.mod", "composer.json", ".project",
+];
+
+const PROJECT_MARKER_EXTENSIONS: &[&str] = &["sln", "csproj", "vbproj", "vcproj", "dsp", "dsw"];
+
+/// True if a file with this name marks its folder as the root of a source project.
+/// (A `.git` folder also does; the planner looks for that in the path.)
+pub fn is_project_marker(path: &str) -> bool {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase());
+    name.is_some_and(|n| PROJECT_MARKER_NAMES.contains(&n.as_str()))
+        || extension_lower(path).is_some_and(|e| PROJECT_MARKER_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// Folders that are regenerable or system clutter rather than content you made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JunkKind {
+    AppBundle,
+    LightroomPreviews,
+    IphotoDerived,
+    Trash,
+    MacMetadata,
+}
+
+impl JunkKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            JunkKind::AppBundle => "application bundle (.app)",
+            JunkKind::LightroomPreviews => "Lightroom previews (.lrdata)",
+            JunkKind::IphotoDerived => "iPhoto previews/thumbnails/data",
+            JunkKind::Trash => "recycle bin, trash or system folder",
+            JunkKind::MacMetadata => "macOS metadata folder",
+        }
+    }
+}
+
+/// What kind of junk, if any, a folder is, judged from its name and its parent's name.
+pub fn junk_kind(name: &str, parent_name: Option<&str>) -> Option<JunkKind> {
+    let name = name.to_ascii_lowercase();
+    let parent = parent_name.map(|p| p.to_ascii_lowercase());
+    if name.ends_with(".app") {
+        return Some(JunkKind::AppBundle);
+    }
+    if name.ends_with(".lrdata") {
+        return Some(JunkKind::LightroomPreviews);
+    }
+    if matches!(
+        name.as_str(),
+        "previews" | "thumbnails" | "data" | "data.noindex"
+    ) && parent
+        .as_deref()
+        .is_some_and(|p| p.contains("iphoto library") || p.ends_with(".photolibrary"))
+    {
+        return Some(JunkKind::IphotoDerived);
+    }
+    let found_n = name
+        .strip_prefix("found.")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    if matches!(
+        name.as_str(),
+        "$recycle.bin" | "recycler" | ".trashes" | "system volume information"
+    ) || name.starts_with(".trash-")
+        || found_n
+    {
+        return Some(JunkKind::Trash);
+    }
+    if matches!(
+        name.as_str(),
+        "__macosx" | ".appledouble" | ".spotlight-v100" | ".fseventsd" | ".temporaryitems"
+            | ".documentrevisions-v100"
+    ) {
+        return Some(JunkKind::MacMetadata);
+    }
+    None
+}
+
+pub fn is_neutral(path: &str) -> bool {
+    let Some(name) = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    NEUTRAL_FILE_NAMES.contains(&name.as_str())
+        // thumbnails Windows Media Player writes next to every album
+        || (name.starts_with("albumart_")
+            && (name.ends_with("_large.jpg") || name.ends_with("_small.jpg")))
+}
+
+pub fn classify(path: &str) -> FileClass {
+    let Some(ext) = extension_lower(path) else {
+        return FileClass::Other;
+    };
+    let ext = ext.as_str();
+    if MEDIA_EXTENSIONS.contains(&ext) {
+        FileClass::Media
+    } else if DOCUMENT_EXTENSIONS.contains(&ext) {
+        FileClass::Document
+    } else if SOURCE_EXTENSIONS.contains(&ext) {
+        FileClass::Source
+    } else if OPAQUE_EXTENSIONS.contains(&ext) {
+        FileClass::Opaque
+    } else {
+        FileClass::Other
+    }
+}
+
+/// A folder counts as media if at least this fraction of its files are media.
+const MEDIA_FRACTION: f64 = 0.99;
+
+/// True if (almost) every file is media, housekeeping files ignored. A few files with
+/// unrecognised names (say, photos that lost their extension) don't change what the folder
+/// is; the caller must still make sure those files' content is covered before relying on
+/// this, because only the content matters for such folders, not where each file sits.
+pub fn is_mostly_media<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut media, mut total) = (0usize, 0usize);
+    for path in paths {
+        if is_neutral(path) {
+            continue;
+        }
+        total += 1;
+        if classify(path) == FileClass::Media {
+            media += 1;
+        }
+    }
+    media > 0 && media as f64 >= MEDIA_FRACTION * total as f64
+}
+
+/// True if every file is media or a document (housekeeping files ignored) and there is at
+/// least one. Adding files to such a folder can't break the files already in it.
+pub fn is_bag<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    all_in(paths, |c| matches!(c, FileClass::Media | FileClass::Document))
+}
+
+fn all_in<'a>(paths: impl IntoIterator<Item = &'a str>, ok: impl Fn(FileClass) -> bool) -> bool {
+    let mut any = false;
+    for path in paths {
+        if is_neutral(path) {
+            continue;
+        }
+        if !ok(classify(path)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_by_extension_case_insensitively() {
+        assert_eq!(classify("/a/IMG_1.JPG"), FileClass::Media);
+        assert_eq!(classify("/a/Budget.XLS"), FileClass::Document);
+        assert_eq!(classify("/a/main.rs"), FileClass::Source);
+        assert_eq!(classify("/a/disk.vmdk"), FileClass::Opaque);
+        assert_eq!(classify("/a/Makefile"), FileClass::Other);
+    }
+
+    #[test]
+    fn housekeeping_files_do_not_spoil_a_media_or_bag_folder() {
+        assert!(is_mostly_media(["/a/1.jpg", "/a/Thumbs.db"]));
+        assert!(is_mostly_media(["/a/1.jpg", "/a/AlbumArt_{ABC-1}_Large.jpg", "/a/AlbumArtSmall.jpg"]));
+        assert!(!is_mostly_media(["/a/Thumbs.db"]));
+        assert!(is_bag(["/a/1.jpg", "/a/notes.doc"]));
+        assert!(!is_mostly_media(["/a/1.jpg", "/a/notes.doc"]));
+    }
+
+    #[test]
+    fn a_handful_of_unrecognised_files_in_a_big_photo_folder_is_still_media() {
+        let mut files: Vec<String> = (0..200).map(|i| format!("/a/IMG_{i}.jpg")).collect();
+        files.push("/a/DSCN3891[1].".to_string());
+        assert!(is_mostly_media(files.iter().map(String::as_str)));
+        files.extend((0..10).map(|i| format!("/a/mystery{i}")));
+        assert!(!is_mostly_media(files.iter().map(String::as_str)));
+        // such a folder is still not a "bag": nothing may be merged into or out of it
+        assert!(!is_bag(files.iter().map(String::as_str)));
+    }
+
+    #[test]
+    fn any_source_or_unknown_file_makes_a_folder_not_a_bag() {
+        assert!(!is_bag(["/a/1.jpg", "/a/main.rs"]));
+        assert!(!is_bag(["/a/1.jpg", "/a/Makefile"]));
+    }
+
+    #[test]
+    fn project_markers_are_recognised() {
+        for path in ["/p/Gemfile", "/p/MAKEFILE", "/p/app.sln", "/p/x.csproj", "/p/package.json"] {
+            assert!(is_project_marker(path), "{path}");
+        }
+        for path in ["/p/photo.jpg", "/p/notes.txt", "/p/main.rs"] {
+            assert!(!is_project_marker(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn junk_folders_are_recognised_by_name() {
+        assert_eq!(junk_kind("iMovie.app", None), Some(JunkKind::AppBundle));
+        assert_eq!(junk_kind("Catalog Previews.lrdata", None), Some(JunkKind::LightroomPreviews));
+        assert_eq!(junk_kind("$RECYCLE.BIN", None), Some(JunkKind::Trash));
+        assert_eq!(junk_kind(".Trash-1000", None), Some(JunkKind::Trash));
+        assert_eq!(junk_kind("found.000", None), Some(JunkKind::Trash));
+        assert_eq!(junk_kind("__MACOSX", None), Some(JunkKind::MacMetadata));
+        // "Data" and "Previews" are only junk inside an iPhoto library
+        assert_eq!(junk_kind("Previews", Some("iPhoto Library")), Some(JunkKind::IphotoDerived));
+        assert_eq!(junk_kind("Data.noindex", Some("iPhoto Library")), Some(JunkKind::IphotoDerived));
+        assert_eq!(junk_kind("Data", Some("Reports")), None);
+        assert_eq!(junk_kind("Originals", Some("iPhoto Library")), None);
+        assert_eq!(junk_kind("Modified", Some("iPhoto Library")), None);
+        assert_eq!(junk_kind("found.txt", None), None);
+    }
+}

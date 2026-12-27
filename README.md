@@ -86,7 +86,7 @@ deduplifier --plan cleanup.plan --canon /my/canon /path/to/other
 
 ## Plan files
 
-`--plan FILE` analyses the database and proposes what could be removed, without touching any file. Blocks are separated by blank lines; `key: value` lines are data and lines starting with `#` are comments (evidence for you to read):
+`--plan FILE` analyses the database and proposes what could be removed or merged, without touching any file. Blocks are separated by blank lines; `key: value` lines are data and lines starting with `#` are comments (evidence for you to read). The header shows, per file type, how much is duplicated and how much the plan removes.
 
 ```
 DELETE
@@ -95,16 +95,53 @@ DELETE
   # 1225 files, 3.0 GB
   # exact copy: keep has every file at the same relative path with identical content
 
+MERGE
+  from: /backups/new/photos/2005a
+  into: /canon/photos/2005a
+  delete-source: yes
+  # 1261 files (3.1 GB) in from; 1180 already in into, 81 to copy (240 MB), 3 of those renamed because a different file has the same name
+  # add: IMG_2001.jpg
+  # add: IMG_2002.jpg  ->  IMG_2002 (from 2005a).jpg
+
 FAMILY
   dir: /work/proj01
   dir: /work/proj02
   # proj01 vs proj02: 270 shared files identical, 11 differ
+
+JUNK
+  path: /mac_backup/Applications/iMovie.app
+  # application bundle (.app): 37007 files, 2.8 GB
+  # 2.8 GB of this exists nowhere else outside junk folders
+
+REVIEW
+  # 2 copies of a 3.6 GB file remain; the extra copies waste 3.6 GB
+  file: /vms/a/WindowsXP.vhd
+  file: /vms/b/WindowsXP.vhd
 ```
 
-- `DELETE` is proposed only when `src` is an exact copy of `keep` (same relative paths, identical content — safe for any file type), or when `src` contains only photos/music/video and every file's content already exists under `keep`.
-- `FAMILY` lists sibling directories that look like versions of one project (same relative paths, mostly identical content, some files differ). Nothing inside a family is ever proposed for deletion.
-- A directory chosen as a keeper is never deleted by another entry, and with `--canon` nothing under canon is ever proposed for deletion (canon is preferred as the keeper).
+- `DELETE` is proposed when `src` is an exact copy of `keep` (same relative paths, identical content — safe for any file type); when `src` is (almost, ≥ 99%) all photos/music/video and every file's content already exists under `keep`; or when `src` contains only photos/documents and every file is at the same relative path in `keep`.
+- `MERGE` copies the files only `from` has into `into` (a better-placed folder that already holds most of it at the same relative paths), then removes `from`. Existing files are never overwritten: a file with the same name but different content is copied as `name (from <folder>).ext`. Set `delete-source: no` to keep `from`. Only folders of photos, music, video and documents are merged; source-code folders never are.
+- `JUNK` lists regenerable or system folders to remove outright: `.app` bundles, Lightroom previews (`.lrdata`), iPhoto `Previews`/`Thumbnails`/`Data` folders, recycle bins and trash, and macOS metadata folders. Junk takes no part in any comparison, so it is never the surviving copy of anything. Unlike every other entry no copy is kept, so the evidence says how much of it exists nowhere else; delete the block if you want to keep it.
+- `FAMILY` lists sibling directories that look like versions of one project (same relative paths, mostly identical content, some files differ). Nothing inside a family is ever proposed for deletion or merged. Plain photo/document folders are not protected, since their files are independent.
+- Folders inside a source project (one holding a `Makefile`, `Gemfile`, `.sln`, `package.json`, a `.git` folder …) are never proposed on their own, so a copy of `vendor/gems` elsewhere never lets it be taken out of a project. A whole project that is an exact copy of another can still be removed.
+- `REVIEW` lists the largest duplicates the plan does not handle (disk images, installers, archives …), so nothing is silently skipped. It is informational only.
+- Housekeeping files (`Thumbs.db`, `desktop.ini`, `.DS_Store`, album-art thumbnails …) are never copied and are ignored when comparing folders.
+- A directory chosen as a keeper or merge destination is never removed by another entry, and with `--canon` nothing under canon is ever proposed for removal (canon is preferred as the keeper).
+- When a removed folder had a descriptive name (`maine vacation`) that the surviving folder does not carry, the entry says so.
 - Anything not listed is left alone, so removing a block from the file is always safe.
+
+## Keeping folder names when sorting photos
+
+`--sort-photos` files photos under `YYYY/YYYY-MM/YYYY-MM-DD/`. Add `--labels` to also keep the descriptive name of the folder a photo came from:
+
+```
+canon/2010/2010-07/2010-07-14/maine_vacation/IMG_1234.jpg
+```
+
+- The label is the nearest informative folder name (the photo's folder and up to two above it). Generic names — `Pictures`, `Originals`, `Modified`, `to_be_edited`, camera folders, dates, month names — are skipped, and the label is lowercased with underscores. Use `--label-ignore whit,laptop,…` for owner, machine and backup names that only you know are meaningless.
+- With `--labels`, identical content anywhere under canon counts as a duplicate: one copy is kept, in the more informative folder and with the more informative file name (`megan_blowing_candles.jpg` beats `IMG_1234.jpg`). An existing copy is moved or renamed if the incoming duplicate is better named.
+- Every original folder name is appended to `albums_catalog.txt` at the root of canon, so a name is never lost when photos merge into a folder with a different label.
+- Photos already in a plain date folder stay valid; labeled and unlabeled photos can share a date.
 
 ## How It Works
 
@@ -124,6 +161,9 @@ The codebase is split into modules primarily to keep each piece independently te
 - **`hashing.rs`**: Hashing operations — `path_to_str`, `count_files`, `compute_file_hash`, and `compute_directory_hash`. Named for its primary responsibility rather than the filesystem, since `compute_directory_hash` also reads from the `directories` table. These are straightforward to test with temporary directories.
 - **`scan.rs`**: `scan_directory` ties `db` and `hashing` together — it walks the directory tree, hashes new/changed files, tracks visited paths for stale detection, and triggers the bottom-up directory hash pass. Tested with temp directories and in-memory databases.
 - **`duplicates.rs`**: `find_duplicate_files` and `find_duplicate_directories` query the database for hash collisions and handle interactive deletion. Tested by seeding an in-memory database directly, so no filesystem scanning is needed.
+- **`plan.rs`**: The `--plan` analysis. Works on in-memory file rows (no database or filesystem), so it is tested with synthetic trees, including an independent replay that checks nothing in a plan can lose content.
+- **`classify.rs`**: File-type classes (media, documents, source, opaque) and the "bag" test that decides whether a folder's files are independent of each other.
+- **`labels.rs`**: Turns folder names into photo labels and judges whether a file name is informative; shared by `plan.rs` and `photos.rs`.
 
 ## Database Schema
 

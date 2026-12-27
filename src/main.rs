@@ -1,7 +1,9 @@
+mod classify;
 mod db;
 mod duplicates;
 mod file_system;
 mod hashing;
+mod labels;
 mod merge;
 mod photos;
 mod plan;
@@ -86,20 +88,47 @@ numeric suffix. Requires --delete and --no-confirmation because it moves and \
 deletes files without prompting.")]
     sort_photos: bool,
 
+    /// with --sort-photos: keep each photo's descriptive source folder name as a subfolder of its date folder
+    #[arg(long, long_help = "\
+With --sort-photos, keep the descriptive name of the folder a photo came from as a \
+subfolder of its date folder: YYYY/YYYY-MM/YYYY-MM-DD/maine_vacation/IMG_1234.jpg. \
+The label is the nearest informative folder name (generic names such as Pictures, \
+Originals, Modified, to_be_edited, camera folders and dates are skipped), lowercased \
+with underscores. Identical content anywhere under canon counts as a duplicate: only \
+one copy is kept, in the more informative folder and with the more informative file \
+name (IMG_1234 loses to megan_blowing_candles). Every original folder name is recorded \
+in albums_catalog.txt at the root of canon so a name is never lost when photos merge.")]
+    labels: bool,
+
+    /// with --labels: words that must never become a label (comma-separated)
+    #[arg(long, value_name = "WORDS", value_delimiter = ',', long_help = "\
+Comma-separated words that never become a folder label, such as owner, machine and \
+backup names that only you recognise as meaningless (e.g. --label-ignore whit,heather,laptop). \
+Folders made up only of such words are skipped when looking for a label. Also used by \
+--plan when noting folder names that would be lost.")]
+    label_ignore: Vec<String>,
+
     /// write a reviewable consolidation plan to FILE (read-only analysis)
     #[arg(long, value_name = "FILE", long_help = "\
 Analyse everything in the database under the given directories and write a plan \
-file proposing what could be deleted, without changing anything. Each DELETE \
-block names the directory to remove (src) and the directory that still holds all \
-of its content (keep). An entry is proposed only when src is an exact copy of keep \
-(same relative paths, identical content), or src contains only photos/music/video \
-and every file's content already exists under keep. FAMILY blocks list sibling \
-directories that look like versions of one project (same relative paths, mostly \
-identical content, some files differ); nothing inside a family is ever proposed \
-for deletion. With --canon, nothing under canon is proposed for deletion and canon \
-is preferred as the keeper. Delete any block you disagree with; anything not \
-listed is left alone. Lines starting with '#' are comments. An existing FILE is \
-never overwritten.")]
+file proposing what could be deleted or merged, without changing anything. Each \
+DELETE block names the directory to remove (src) and the directory that still holds \
+all of its content (keep): src is an exact copy of keep (same relative paths, \
+identical content), or contains only photos/music/video whose content already \
+exists under keep, or contains only photos/documents all at the same relative paths \
+in keep. A MERGE block copies the files only 'from' has into a better-placed 'into' \
+folder (never overwriting; clashes get a '(from <folder>)' suffix) and then removes \
+'from'; only photo/music/video/document folders are merged, never source code. \
+FAMILY blocks list sibling directories that look like versions of one project; \
+nothing inside a family is deleted or merged, and folders inside a source project \
+(one with a Makefile, Gemfile, .sln, .git …) are never proposed on their own. JUNK \
+blocks list regenerable or system folders to remove outright (.app bundles, \
+Lightroom previews, iPhoto previews/thumbnails, recycle bins, macOS metadata); they \
+never serve as the surviving copy of anything, and each says how much of it exists \
+nowhere else. REVIEW blocks list large duplicates the plan does not handle. With \
+--canon, nothing under canon is removed and canon is preferred as the keeper. Delete \
+any block you disagree with; anything not listed is left alone. Lines starting with \
+'#' are comments. An existing FILE is never overwritten.")]
     plan: Option<PathBuf>,
 
     // ── Common options ────────────────────────────────────────────────────────
@@ -208,6 +237,12 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
+    if args.labels && !args.sort_photos {
+        eprintln!("Error: --labels only applies to --sort-photos.");
+        std::process::exit(1);
+    }
+    labels::set_extra_generic_words(&args.label_ignore);
+
     let conn = db::init_database(&args.database)?;
 
     let all_directories: Vec<&Path> = build_scan_list(&args.directories, args.canon.as_ref())
@@ -311,7 +346,13 @@ fn main() -> Result<()> {
         }
         Op::SortPhotos { canon } => {
             ui::show_section("Sorting photos into date-based directories");
-            ui::run_sort_photos(&conn, &all_directories, canon, skip_canon)?;
+            ui::run_sort_photos(
+                &conn,
+                &all_directories,
+                canon,
+                skip_canon,
+                &photos::SortOptions { labels: args.labels },
+            )?;
         }
     }
 

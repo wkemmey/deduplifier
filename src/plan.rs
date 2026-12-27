@@ -1,14 +1,19 @@
 //! Read-only analysis that proposes a consolidation plan.
 //!
-//! The plan contains two kinds of entries:
+//! The plan contains these kinds of entries:
 //!
 //! * `FAMILY` — sibling directories that look like versions of one thing
 //!   (same relative paths, mostly identical content, some files differ).
-//!   Nothing inside a family is ever proposed for deletion.
-//! * `DELETE` — a directory whose content is fully preserved by a named keeper:
-//!   either an exact copy (same relative paths and content, safe for any file
-//!   type), or a media-only directory whose every file also exists under the
-//!   keeper (structure does not matter for photos, music and video).
+//!   Nothing inside a family is ever proposed for deletion or merged.
+//! * `DELETE` — a directory whose content is fully preserved by a named keeper: an exact
+//!   copy (same relative paths and content, safe for any file type), a media-only directory
+//!   whose every file also exists under the keeper (structure does not matter for photos,
+//!   music and video), or a documents/media directory whose files all sit at the same
+//!   relative paths in the keeper.
+//! * `MERGE` — a documents/media directory that mostly overlaps a better-placed one: the
+//!   files it alone has are copied across (never overwriting; a clash gets a
+//!   `(from <folder>)` suffix) and then it is removed. Source-code folders are never merged.
+//! * `REVIEW` — large duplicates the plan does not handle, so nothing is silently skipped.
 //!
 //! Everything here works on in-memory data so it can be tested without a
 //! database or filesystem; `ui::run_plan` loads the rows and writes the file.
@@ -16,7 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::Path;
+
+use crate::classify::{self, FileClass, JunkKind};
+use crate::labels;
 
 const SEP: char = std::path::MAIN_SEPARATOR;
 
@@ -32,22 +39,21 @@ const MAX_LOCATIONS: usize = 64;
 const MAX_KEEPERS: usize = 8;
 /// Cap on how many evidence lines are printed per family.
 const MAX_FAMILY_EVIDENCE: usize = 5;
-
-const MEDIA_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "png", "gif", "bmp", "tif", "tiff", "heic", "heif", "webp", "cr2", "cr3",
-    "nef", "arw", "dng", "orf", "rw2", "srf", "mov", "mp4", "m4v", "avi", "wmv", "mpg", "mpeg",
-    "3gp", "mts", "m2ts", "mkv", "mp3", "m4a", "aac", "flac", "wav", "ogg", "wma",
-];
-
-/// Housekeeping files that may sit in a media directory without making it "not media".
-const NEUTRAL_FILE_NAMES: &[&str] = &[
-    "thumbs.db",
-    "desktop.ini",
-    ".ds_store",
-    "picasa.ini",
-    ".picasa.ini",
-    "zbthumbnail.info",
-];
+/// Directories with fewer files than this are never proposed for merging.
+const MIN_MERGE_FILES: usize = 5;
+/// A merge needs at least this fraction of the source's files already present, at the same
+/// relative path with the same content, in the destination…
+const MIN_MERGE_IDENTICAL: f64 = 0.5;
+/// …and at most this fraction at the same path with different content.
+const MAX_MERGE_CONFLICTS: f64 = 0.2;
+/// How many files are checked first to rule out hopeless merge pairs cheaply.
+const MERGE_SAMPLE: usize = 32;
+/// How many files are listed in a MERGE block before the list is cut off.
+const MAX_LISTED_ADDS: usize = 100;
+/// REVIEW blocks are produced for the largest unhandled duplicates only.
+const MAX_REVIEWS: usize = 25;
+const MIN_REVIEW_BYTES: u64 = 50_000_000;
+const MAX_REVIEW_PATHS: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -67,6 +73,8 @@ pub enum DeleteKind {
     ExactCopy,
     /// Media-only; every file's content exists somewhere under the keeper.
     CoveredCollection,
+    /// Documents/media; every file is at the same relative path in the keeper, which has more.
+    Subset,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +86,31 @@ pub struct Delete {
     pub files: usize,
     pub bytes: u64,
     pub keep_under_canon: bool,
+    /// A descriptive folder name on `src` that `keep` does not carry.
+    pub dropped_label: Option<String>,
+}
+
+/// One file to copy during a merge.
+#[derive(Debug, Clone)]
+pub struct Add {
+    pub rel: String,
+    /// Where it lands in the destination; differs from `rel` when it clashes with a
+    /// different file at the same path.
+    pub dest_rel: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Merge {
+    pub from: String,
+    pub into: String,
+    pub adds: Vec<Add>,
+    pub already_present: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub add_bytes: u64,
+    pub delete_source: bool,
+    pub into_under_canon: bool,
+    pub dropped_label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,15 +119,59 @@ pub struct Family {
     pub evidence: Vec<String>,
 }
 
+/// A folder of regenerable or system clutter, proposed for removal outright. Unlike every
+/// other entry it is not backed by a surviving copy, so it says how much exists nowhere else.
+#[derive(Debug, Clone)]
+pub struct Junk {
+    pub path: String,
+    pub kind: JunkKind,
+    pub files: usize,
+    pub bytes: u64,
+    /// Bytes whose content exists in no folder outside junk.
+    pub unique_bytes: u64,
+}
+
+/// An informational block: something the plan does not act on but you should know about.
+#[derive(Debug, Clone)]
+pub struct Review {
+    pub note: String,
+    pub files: Vec<String>,
+}
+
+/// How much of one file class the plan covers. Sizes count every copy.
+#[derive(Debug, Clone)]
+pub struct ClassRow {
+    pub class: FileClass,
+    pub files: usize,
+    pub bytes: u64,
+    /// Bytes held by copies beyond the first of each distinct file.
+    pub extra_bytes: u64,
+    /// Extra-copy bytes the plan removes.
+    pub removed_bytes: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Plan {
     pub deletes: Vec<Delete>,
+    pub merges: Vec<Merge>,
+    pub junk: Vec<Junk>,
     pub families: Vec<Family>,
+    pub reviews: Vec<Review>,
+    pub classes: Vec<ClassRow>,
 }
 
 impl Plan {
+    /// Bytes freed: everything deleted, merge sources net of what is copied across, and junk.
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.deletes.iter().map(|d| d.bytes).sum()
+        let deleted: u64 = self.deletes.iter().map(|d| d.bytes).sum();
+        let merged: u64 = self
+            .merges
+            .iter()
+            .filter(|m| m.delete_source)
+            .map(|m| m.bytes.saturating_sub(m.add_bytes))
+            .sum();
+        let junk: u64 = self.junk.iter().map(|j| j.bytes).sum();
+        deleted + merged + junk
     }
 }
 
@@ -366,36 +443,35 @@ fn find_families(index: &Index) -> Vec<Family> {
 // Delete candidates
 // ---------------------------------------------------------------------------
 
+/// What to do with a candidate directory.
+enum Action {
+    Delete(DeleteKind),
+    Merge {
+        adds: Vec<Add>,
+        already_present: usize,
+        add_bytes: u64,
+    },
+}
+
 struct Candidate {
     dir: String,
     keepers: Vec<String>,
-    kind: DeleteKind,
+    action: Action,
     files: usize,
     bytes: u64,
 }
 
-fn is_media_only(files: &[File]) -> bool {
-    let mut any_media = false;
-    for f in files {
-        let path = Path::new(&f.path);
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if NEUTRAL_FILE_NAMES.contains(&name.as_str()) {
-            continue;
-        }
-        let is_media = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
-        if !is_media {
-            return false;
-        }
-        any_media = true;
-    }
-    any_media
+fn paths_of(files: &[File]) -> impl Iterator<Item = &str> {
+    files.iter().map(|f| f.path.as_str())
+}
+
+/// The files that matter when comparing folders: housekeeping files such as `Thumbs.db`
+/// are regenerated by programs, so they are never copied or counted.
+fn substantive(files: &[File]) -> Vec<&File> {
+    files
+        .iter()
+        .filter(|f| !classify::is_neutral(&f.path))
+        .collect()
 }
 
 /// Directories that hold exactly the same relative paths and content as `dir`.
@@ -438,7 +514,7 @@ fn find_exact_copies(index: &Index, dir: &str, range: Range<usize>) -> Vec<Strin
 
 /// Directories under which every file's content (by hash) can be found, wherever it sits.
 fn find_covering_dirs(index: &Index, dir: &str, range: Range<usize>) -> Vec<String> {
-    let files = &index.files[range];
+    let files: Vec<&File> = substantive(&index.files[range]);
     let Some(rarest) = files
         .iter()
         .min_by_key(|f| index.locations[f.hash as usize].len())
@@ -461,7 +537,7 @@ fn find_covering_dirs(index: &Index, dir: &str, range: Range<usize>) -> Vec<Stri
     }
 
     let mut seen: HashSet<u32> = HashSet::new();
-    for f in files {
+    for f in &files {
         if candidates.is_empty() {
             break;
         }
@@ -482,6 +558,7 @@ fn find_covering_dirs(index: &Index, dir: &str, range: Range<usize>) -> Vec<Stri
 fn find_candidates(
     index: &Index,
     protected: &PathSet,
+    projects: &PathSet,
     canon: Option<&str>,
 ) -> Vec<Candidate> {
     let mut accepted = PathSet::default();
@@ -495,23 +572,40 @@ fn find_candidates(
         if canon.is_some_and(|c| overlaps(c, dir)) || dir.contains(['\n', '\r']) {
             continue;
         }
+        // A project root may still be removed as a whole (an exact copy of another project);
+        // folders inside one never are.
+        if parent(dir).is_some_and(|p| projects.has_ancestor_or_self(p)) {
+            continue;
+        }
         let range = index.range(dir);
         if range.is_empty() {
             continue;
         }
 
-        let (keepers, kind) = {
+        let files = &index.files[range.clone()];
+        let found = {
             let exact = find_exact_copies(index, dir, range.clone());
             if !exact.is_empty() {
-                (exact, DeleteKind::ExactCopy)
-            } else if is_media_only(&index.files[range.clone()]) {
-                (
-                    find_covering_dirs(index, dir, range.clone()),
-                    DeleteKind::CoveredCollection,
-                )
+                Some((exact, Action::Delete(DeleteKind::ExactCopy)))
+            } else if classify::is_mostly_media(paths_of(files)) {
+                // Every file's content, including any unrecognised ones, must be under the
+                // keeper (find_covering_dirs checks all of them).
+                let covering = find_covering_dirs(index, dir, range.clone());
+                if !covering.is_empty() {
+                    Some((covering, Action::Delete(DeleteKind::CoveredCollection)))
+                } else if classify::is_bag(paths_of(files)) {
+                    find_merge(index, dir, range.clone(), canon)
+                } else {
+                    None
+                }
+            } else if classify::is_bag(paths_of(files)) {
+                find_merge(index, dir, range.clone(), canon)
             } else {
-                continue;
+                None
             }
+        };
+        let Some((keepers, action)) = found else {
+            continue;
         };
         let mut keepers: Vec<String> = keepers
             .into_iter()
@@ -530,12 +624,178 @@ fn find_candidates(
         candidates.push(Candidate {
             dir: dir.clone(),
             keepers,
-            kind,
+            action,
             files: range.len(),
             bytes: index.files[range].iter().map(|f| f.size).sum(),
         });
     }
     candidates
+}
+
+/// `dir/rel` with ` (from <name>)` inserted before the extension, made unique among
+/// `taken` and the files already in `into`.
+fn suffixed_rel(
+    index: &Index,
+    into: &str,
+    rel: &str,
+    from_name: &str,
+    taken: &mut HashSet<String>,
+) -> String {
+    let (folder, file) = match rel.rfind(SEP) {
+        Some(i) => (&rel[..=i], &rel[i + SEP.len_utf8()..]),
+        None => ("", rel),
+    };
+    let (stem, ext) = match file.rfind('.') {
+        Some(i) if i > 0 => (&file[..i], &file[i..]),
+        _ => (file, ""),
+    };
+    for n in 0.. {
+        let name = if n == 0 {
+            format!("{stem} (from {from_name}){ext}")
+        } else {
+            format!("{stem} (from {from_name} {n}){ext}")
+        };
+        let candidate = format!("{folder}{name}");
+        if !taken.contains(&candidate)
+            && index.find(&format!("{into}{SEP}{candidate}")).is_none()
+        {
+            taken.insert(candidate.clone());
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Propose merging the documents/media directory `dir` into a better-placed directory that
+/// already holds most of it at the same relative paths. Returns the destination and either a
+/// plain delete (everything is already there) or the merge to perform.
+fn find_merge(
+    index: &Index,
+    dir: &str,
+    range: Range<usize>,
+    canon: Option<&str>,
+) -> Option<(Vec<String>, Action)> {
+    let files: Vec<&File> = substantive(&index.files[range]);
+    if files.len() < MIN_MERGE_FILES {
+        return None;
+    }
+    let prefix_len = dir.len() + SEP.len_utf8();
+
+    // Every location of a file's content votes for the directory that would line up with
+    // `dir` if the file sits at the same relative path there.
+    let vote = |sample: &[&File]| -> HashMap<&str, usize> {
+        let mut votes: HashMap<&str, usize> = HashMap::new();
+        for f in sample {
+            let rel = &f.path[prefix_len..];
+            for &li in index.locations[f.hash as usize].iter().take(MAX_LOCATIONS) {
+                let loc = index.files[li as usize].path.as_str();
+                let Some(candidate) = loc
+                    .strip_suffix(rel)
+                    .and_then(|before| before.strip_suffix(SEP))
+                else {
+                    continue;
+                };
+                if !overlaps(candidate, dir) {
+                    *votes.entry(candidate).or_default() += 1;
+                }
+            }
+        }
+        votes
+    };
+
+    let step = (files.len() / MERGE_SAMPLE).max(1);
+    let sample: Vec<&File> = files.iter().step_by(step).take(MERGE_SAMPLE).copied().collect();
+    let sample_votes = vote(&sample);
+    let mut promising: Vec<(&str, usize)> = sample_votes
+        .into_iter()
+        .filter(|&(c, v)| {
+            v as f64 >= 0.5 * MIN_MERGE_IDENTICAL * sample.len() as f64
+                && keep_rank(canon, c) < keep_rank(canon, dir)
+        })
+        .collect();
+    promising.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let from_name = dir.rsplit(SEP).next().unwrap_or(dir);
+    for (into, _) in promising.into_iter().take(3) {
+        if !index.is_dir(into) || !classify::is_bag(paths_of(&index.files[index.range(into)])) {
+            continue;
+        }
+
+        let under_into = |hash: u32| {
+            index.locations[hash as usize]
+                .iter()
+                .any(|&li| is_under(&index.files[li as usize].path, into))
+        };
+
+        let mut identical = 0usize;
+        let mut conflicts = 0usize;
+        let mut already_present = 0usize;
+        let mut plain: Vec<&File> = Vec::new();
+        let mut clashing: Vec<&File> = Vec::new();
+        for f in &files {
+            let rel = &f.path[prefix_len..];
+            match index.find(&format!("{into}{SEP}{rel}")) {
+                Some(other) if other.hash == f.hash => identical += 1,
+                Some(_) => {
+                    conflicts += 1;
+                    if under_into(f.hash) {
+                        already_present += 1;
+                    } else {
+                        clashing.push(f);
+                    }
+                }
+                None => {
+                    if under_into(f.hash) {
+                        already_present += 1;
+                    } else {
+                        plain.push(f);
+                    }
+                }
+            }
+        }
+
+        let total = files.len() as f64;
+        if (identical as f64) < MIN_MERGE_IDENTICAL * total
+            || conflicts as f64 > MAX_MERGE_CONFLICTS * total
+        {
+            continue;
+        }
+
+        if plain.is_empty() && clashing.is_empty() && already_present == 0 {
+            return Some((
+                vec![into.to_string()],
+                Action::Delete(DeleteKind::Subset),
+            ));
+        }
+
+        let mut taken: HashSet<String> = plain.iter().map(|f| f.path[prefix_len..].to_string()).collect();
+        let mut adds: Vec<Add> = plain
+            .iter()
+            .map(|f| {
+                let rel = f.path[prefix_len..].to_string();
+                Add {
+                    dest_rel: rel.clone(),
+                    rel,
+                }
+            })
+            .collect();
+        for f in &clashing {
+            let rel = f.path[prefix_len..].to_string();
+            let dest_rel = suffixed_rel(index, into, &rel, from_name, &mut taken);
+            adds.push(Add { rel, dest_rel });
+        }
+        adds.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let add_bytes = plain.iter().chain(clashing.iter()).map(|f| f.size).sum();
+        return Some((
+            vec![into.to_string()],
+            Action::Merge {
+                adds,
+                already_present: already_present + identical,
+                add_bytes,
+            },
+        ));
+    }
+    None
 }
 
 /// Lower sorts first and is preferred as a keeper: under canon, then the shallower
@@ -553,8 +813,21 @@ fn keep_rank(canon: Option<&str>, path: &str) -> (bool, usize, String) {
 /// Nothing under `canon` is ever proposed for deletion.
 pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> Plan {
     let canon = canon.map(|c| c.trim_end_matches(SEP));
+    // Junk takes no part in comparisons: it can never be the surviving copy of anything.
+    let (rows, mut junk) = split_junk(rows, roots);
     let index = Index::new(rows, roots);
-    let families = find_families(&index);
+    let projects = find_project_roots(&index);
+    // Only directories that are not plain photo/document folders need protecting: files in
+    // those are independent, and merging never overwrites.
+    let families: Vec<Family> = find_families(&index)
+        .into_iter()
+        .filter_map(|mut family| {
+            family
+                .members
+                .retain(|m| !classify::is_bag(paths_of(&index.files[index.range(m)])));
+            (family.members.len() >= 2).then_some(family)
+        })
+        .collect();
 
     let mut protected = PathSet::default();
     for family in &families {
@@ -563,7 +836,7 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
         }
     }
 
-    let mut candidates = find_candidates(&index, &protected, canon);
+    let mut candidates = find_candidates(&index, &protected, &projects, canon);
     // Biggest first; among equals, the copy that is least worth keeping goes first.
     candidates.sort_by(|a, b| {
         b.bytes
@@ -572,36 +845,237 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
     });
 
     // Greedy resolution: an entry is accepted only if it touches neither a tree already
-    // scheduled for deletion nor a tree already promised as a keeper.
+    // scheduled for removal nor a tree already promised as a keeper or merge destination.
+    let in_canon = |p: &str| canon.is_some_and(|c| p == c || is_under(p, c));
+    // Trees that may themselves be removed make poor keepers: choosing one pins it in place
+    // and leaves an extra copy somewhere else.
+    let mut removable = PathSet::default();
+    for cand in &candidates {
+        removable.insert(&cand.dir);
+    }
     let mut deleted = PathSet::default();
     let mut kept = PathSet::default();
     let mut deletes = Vec::new();
+    let mut merges = Vec::new();
     for cand in candidates {
         if deleted.overlaps(&cand.dir) || kept.overlaps(&cand.dir) {
             continue;
         }
-        let Some(keep) = cand.keepers.iter().find(|k| !deleted.overlaps(k)) else {
+        let usable = |k: &&String| !deleted.overlaps(k);
+        // Reusing a tree that is already protected pins nothing new; after that prefer trees
+        // that are not themselves up for removal.
+        let Some(keep) = cand
+            .keepers
+            .iter()
+            .filter(usable)
+            .find(|k| kept.has_ancestor_or_self(k))
+            .or_else(|| cand.keepers.iter().filter(usable).find(|k| !removable.overlaps(k)))
+            .or_else(|| cand.keepers.iter().find(usable))
+        else {
             continue;
         };
         deleted.insert(&cand.dir);
         kept.insert(keep);
-        deletes.push(Delete {
-            src: cand.dir.clone(),
-            keep: keep.clone(),
-            other_keepers: cand
-                .keepers
-                .iter()
-                .filter(|k| *k != keep && !deleted.overlaps(k))
-                .cloned()
-                .collect(),
-            kind: cand.kind,
-            files: cand.files,
-            bytes: cand.bytes,
-            keep_under_canon: canon.is_some_and(|c| keep == c || is_under(keep, c)),
-        });
+        let dropped_label = dropped_label(&cand.dir, keep, roots);
+        match cand.action {
+            Action::Delete(kind) => deletes.push(Delete {
+                src: cand.dir.clone(),
+                keep: keep.clone(),
+                other_keepers: cand
+                    .keepers
+                    .iter()
+                    .filter(|k| *k != keep && !deleted.overlaps(k))
+                    .cloned()
+                    .collect(),
+                kind,
+                files: cand.files,
+                bytes: cand.bytes,
+                keep_under_canon: in_canon(keep),
+                dropped_label,
+            }),
+            Action::Merge {
+                adds,
+                already_present,
+                add_bytes,
+            } => merges.push(Merge {
+                from: cand.dir.clone(),
+                into: keep.clone(),
+                adds,
+                already_present,
+                files: cand.files,
+                bytes: cand.bytes,
+                add_bytes,
+                delete_source: true,
+                into_under_canon: in_canon(keep),
+                dropped_label,
+            }),
+        }
     }
 
-    Plan { deletes, families }
+    // Junk already inside a removed tree is covered by that removal; junk under canon stays.
+    junk.retain(|j| {
+        !deleted.has_ancestor_or_self(&j.path)
+            && !canon.is_some_and(|c| overlaps(c, &j.path))
+            && !j.path.contains(['\n', '\r'])
+    });
+    junk.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+
+    let (classes, reviews) = summarize(&index, &deleted);
+    Plan {
+        deletes,
+        merges,
+        junk,
+        families,
+        reviews,
+        classes,
+    }
+}
+
+/// Take junk folders (see [`classify::junk_kind`]) out of `rows`. Returns the remaining rows
+/// and one entry per outermost junk folder.
+fn split_junk(rows: Vec<FileRow>, roots: &[String]) -> (Vec<FileRow>, Vec<Junk>) {
+    let roots: Vec<&str> = roots.iter().map(|r| r.trim_end_matches(SEP)).collect();
+    let mut kept: Vec<FileRow> = Vec::new();
+    let mut found: BTreeMap<String, (JunkKind, Vec<(String, u64)>)> = BTreeMap::new();
+    for row in rows {
+        let Some(root) = roots.iter().find(|r| is_under(&row.path, r)) else {
+            continue;
+        };
+        match junk_folder(&row.path, root) {
+            Some((folder, kind)) => found
+                .entry(folder)
+                .or_insert_with(|| (kind, Vec::new()))
+                .1
+                .push((row.hash, row.size)),
+            None => kept.push(row),
+        }
+    }
+
+    let known: HashSet<&str> = kept.iter().map(|r| r.hash.as_str()).collect();
+    let junk = found
+        .into_iter()
+        .map(|(path, (kind, files))| Junk {
+            path,
+            kind,
+            files: files.len(),
+            bytes: files.iter().map(|f| f.1).sum(),
+            unique_bytes: files
+                .iter()
+                .filter(|(hash, _)| !known.contains(hash.as_str()))
+                .map(|f| f.1)
+                .sum(),
+        })
+        .collect();
+    (kept, junk)
+}
+
+/// The outermost junk folder `path` sits in below `root`, if any.
+fn junk_folder(path: &str, root: &str) -> Option<(String, JunkKind)> {
+    let relative = &path[root.len() + SEP.len_utf8()..];
+    let parts: Vec<&str> = relative.split(SEP).collect();
+    let mut previous = root.rsplit(SEP).next();
+    let mut end = root.len();
+    // every component but the last is a folder
+    for part in &parts[..parts.len() - 1] {
+        end += SEP.len_utf8() + part.len();
+        if let Some(kind) = classify::junk_kind(part, previous) {
+            return Some((path[..end].to_string(), kind));
+        }
+        previous = Some(part);
+    }
+    None
+}
+
+/// Folders that are the root of a source project: they hold a build or project file, or a
+/// `.git` folder. Nothing inside one is ever proposed on its own, because a copy of
+/// `vendor/gems` elsewhere does not make it safe to take it out of this project.
+fn find_project_roots(index: &Index) -> PathSet {
+    let git = format!("{SEP}.git{SEP}");
+    let mut roots = PathSet::default();
+    for f in &index.files {
+        if classify::is_project_marker(&f.path) {
+            if let Some(dir) = parent(&f.path) {
+                roots.insert(dir);
+            }
+        } else if let Some(i) = f.path.find(&git) {
+            roots.insert(&f.path[..i]);
+        }
+    }
+    roots
+}
+
+/// A descriptive folder name on `src` that disappears because `keep` carries none.
+fn dropped_label(src: &str, keep: &str, roots: &[String]) -> Option<String> {
+    let label = labels::label_for_dir(src, roots)?;
+    labels::label_for_dir(keep, roots).is_none().then_some(label)
+}
+
+/// Per-class totals, and the largest duplicates that remain after the plan.
+/// `removed` holds every directory the plan removes (deleted or merged-away).
+fn summarize(index: &Index, removed: &PathSet) -> (Vec<ClassRow>, Vec<Review>) {
+    let mut rows: BTreeMap<FileClass, ClassRow> = FileClass::ALL
+        .iter()
+        .map(|&class| {
+            (
+                class,
+                ClassRow {
+                    class,
+                    files: 0,
+                    bytes: 0,
+                    extra_bytes: 0,
+                    removed_bytes: 0,
+                },
+            )
+        })
+        .collect();
+    for f in &index.files {
+        let row = rows.get_mut(&classify::classify(&f.path)).expect("all classes present");
+        row.files += 1;
+        row.bytes += f.size;
+    }
+
+    let mut leftovers: Vec<(u64, u64, Vec<&str>)> = Vec::new();
+    for locations in &index.locations {
+        let Some(&first) = locations.first() else {
+            continue;
+        };
+        let first = &index.files[first as usize];
+        let copies = locations.len();
+        let remaining: Vec<&str> = locations
+            .iter()
+            .map(|&li| index.files[li as usize].path.as_str())
+            .filter(|p| !parent(p).is_some_and(|d| removed.has_ancestor_or_self(d)))
+            .collect();
+        // A merge copies a lone survivor of removed folders into its destination.
+        let remaining_count = remaining.len().max(1);
+        let extra = (copies as u64 - 1) * first.size;
+        let remaining_extra = (remaining_count as u64 - 1) * first.size;
+
+        let row = rows.get_mut(&classify::classify(&first.path)).expect("all classes present");
+        row.extra_bytes += extra;
+        row.removed_bytes += extra.saturating_sub(remaining_extra);
+
+        if remaining_extra >= MIN_REVIEW_BYTES {
+            leftovers.push((remaining_extra, first.size, remaining));
+        }
+    }
+
+    leftovers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    let reviews = leftovers
+        .into_iter()
+        .take(MAX_REVIEWS)
+        .map(|(wasted, size, paths)| Review {
+            note: format!(
+                "{} copies of a {} file remain; the extra copies waste {}",
+                paths.len(),
+                fmt_bytes(size),
+                fmt_bytes(wasted)
+            ),
+            files: paths.iter().take(MAX_REVIEW_PATHS).map(|p| p.to_string()).collect(),
+        })
+        .collect();
+
+    (rows.into_values().collect(), reviews)
 }
 
 // ---------------------------------------------------------------------------
@@ -639,7 +1113,12 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     );
     let _ = writeln!(out, "#");
     let _ = writeln!(out, "#   DELETE  src: is removed; keep: must still hold all of its content.");
+    let _ = writeln!(out, "#   MERGE   files only in from: are copied into into: (never overwriting), then from: is removed.");
+    let _ = writeln!(out, "#           Set delete-source: no to keep from: after the copy.");
     let _ = writeln!(out, "#   FAMILY  dirs that look like versions of one thing; nothing inside is touched.");
+    let _ = writeln!(out, "#   JUNK    path: is regenerable or system clutter (apps, previews, recycle bins); removed outright.");
+    let _ = writeln!(out, "#           Unlike the others, no other copy is kept; the evidence says how much exists nowhere else.");
+    let _ = writeln!(out, "#   REVIEW  duplicates this plan does not handle; informational only.");
     let _ = writeln!(out, "#");
     let _ = writeln!(out, "# Scanned roots:");
     for root in roots {
@@ -647,11 +1126,42 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     }
     let _ = writeln!(
         out,
-        "# Summary: {} DELETE entries reclaiming {}; {} FAMILY groups protected.",
+        "# Summary: {} DELETE, {} MERGE and {} JUNK entries reclaiming {}; {} FAMILY groups protected.",
         plan.deletes.len(),
+        plan.merges.len(),
+        plan.junk.len(),
         fmt_bytes(plan.reclaimable_bytes()),
         plan.families.len()
     );
+    let _ = writeln!(out, "#");
+    let _ = writeln!(out, "# What the plan covers (sizes count every copy):");
+    let _ = writeln!(
+        out,
+        "#   {:<36} {:>10} {:>14} {:>12} {:>16}",
+        "", "total", "extra copies", "removed", "still duplicated"
+    );
+    for row in &plan.classes {
+        let _ = writeln!(
+            out,
+            "#   {:<36} {:>10} {:>14} {:>12} {:>16}",
+            row.class.name(),
+            fmt_bytes(row.bytes),
+            fmt_bytes(row.extra_bytes),
+            fmt_bytes(row.removed_bytes),
+            fmt_bytes(row.extra_bytes.saturating_sub(row.removed_bytes))
+        );
+    }
+    if !plan.junk.is_empty() {
+        let bytes: u64 = plan.junk.iter().map(|j| j.bytes).sum();
+        let unique: u64 = plan.junk.iter().map(|j| j.unique_bytes).sum();
+        let _ = writeln!(
+            out,
+            "#   (junk, excluded from the table: {} in {} folders, {} of it exists nowhere else)",
+            fmt_bytes(bytes),
+            plan.junk.len(),
+            fmt_bytes(unique)
+        );
+    }
 
     let _ = writeln!(out, "\n# ===================== DELETE =====================");
     for d in &plan.deletes {
@@ -672,12 +1182,72 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
                     "  # media only: every file's content also exists somewhere under keep (folder structure may differ)"
                 );
             }
+            DeleteKind::Subset => {
+                let _ = writeln!(
+                    out,
+                    "  # every file is at the same relative path with identical content in keep, which has more files"
+                );
+            }
         }
         if d.keep_under_canon {
             let _ = writeln!(out, "  # keep is under --canon");
         }
+        if let Some(label) = &d.dropped_label {
+            let _ = writeln!(out, "  # note: src folder name \"{label}\" is not carried by keep");
+        }
         for other in &d.other_keepers {
             let _ = writeln!(out, "  # alternative keeper: {other}");
+        }
+    }
+
+    let _ = writeln!(out, "\n# ===================== MERGE =====================");
+    for m in &plan.merges {
+        let _ = writeln!(out, "\nMERGE");
+        let _ = writeln!(out, "  from: {}", m.from);
+        let _ = writeln!(out, "  into: {}", m.into);
+        let _ = writeln!(out, "  delete-source: {}", if m.delete_source { "yes" } else { "no" });
+        let renamed = m.adds.iter().filter(|a| a.rel != a.dest_rel).count();
+        let _ = writeln!(
+            out,
+            "  # {} files ({}) in from; {} already in into, {} to copy ({}), {} of those renamed because a different file has the same name",
+            m.files,
+            fmt_bytes(m.bytes),
+            m.already_present,
+            m.adds.len(),
+            fmt_bytes(m.add_bytes),
+            renamed
+        );
+        if m.into_under_canon {
+            let _ = writeln!(out, "  # into is under --canon");
+        }
+        if let Some(label) = &m.dropped_label {
+            let _ = writeln!(out, "  # note: from folder name \"{label}\" is not carried by into");
+        }
+        for add in m.adds.iter().take(MAX_LISTED_ADDS) {
+            if add.rel == add.dest_rel {
+                let _ = writeln!(out, "  # add: {}", add.rel);
+            } else {
+                let _ = writeln!(out, "  # add: {}  ->  {}", add.rel, add.dest_rel);
+            }
+        }
+        if m.adds.len() > MAX_LISTED_ADDS {
+            let _ = writeln!(out, "  # ... and {} more", m.adds.len() - MAX_LISTED_ADDS);
+        }
+    }
+
+    let _ = writeln!(out, "\n# ===================== JUNK =====================");
+    for j in &plan.junk {
+        let _ = writeln!(out, "\nJUNK");
+        let _ = writeln!(out, "  path: {}", j.path);
+        let _ = writeln!(out, "  # {}: {} files, {}", j.kind.name(), j.files, fmt_bytes(j.bytes));
+        if j.unique_bytes == 0 {
+            let _ = writeln!(out, "  # all of this content also exists outside junk folders");
+        } else {
+            let _ = writeln!(
+                out,
+                "  # {} of this exists nowhere else outside junk folders",
+                fmt_bytes(j.unique_bytes)
+            );
         }
     }
 
@@ -689,6 +1259,16 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
         }
         for line in &family.evidence {
             let _ = writeln!(out, "  # {line}");
+        }
+    }
+
+    let _ = writeln!(out, "\n# ===================== REVIEW =====================");
+    let _ = writeln!(out, "# Large duplicates that remain after this plan (nothing here is acted on).");
+    for review in &plan.reviews {
+        let _ = writeln!(out, "\nREVIEW");
+        let _ = writeln!(out, "  # {}", review.note);
+        for file in &review.files {
+            let _ = writeln!(out, "  file: {file}");
         }
     }
     out
@@ -802,6 +1382,38 @@ mod tests {
         }
     }
 
+    fn big_photo_folder_fixture(stray_is_covered: bool) -> Vec<FileRow> {
+        let mut items: Vec<(String, String)> = Vec::new();
+        for i in 0..200 {
+            items.push((format!("export/IMG_{i}.jpg"), format!("h{i}")));
+            items.push((format!("zoriginals/2010/IMG_{i}.jpg"), format!("h{i}")));
+        }
+        items.push(("export/DSCN3891[1].".to_string(), "stray".to_string()));
+        if stray_is_covered {
+            items.push(("zoriginals/2010/DSCN3891.jpg".to_string(), "stray".to_string()));
+        }
+        // makes zoriginals/2010 strictly bigger than export, so it is the one that stays
+        items.push(("zoriginals/2010/extra.jpg".to_string(), "extra".to_string()));
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|(a, b)| (a.as_str(), b.as_str(), 10)).collect();
+        rows(&borrowed)
+    }
+
+    #[test]
+    fn a_few_unrecognised_files_do_not_stop_a_photo_folder_being_covered() {
+        let data = big_photo_folder_fixture(true);
+        let plan = build_plan(data.clone(), &root(), None);
+        assert_eq!(deleted(&plan), vec![p("export")]);
+        assert_eq!(plan.deletes[0].kind, DeleteKind::CoveredCollection);
+        assert_plan_is_safe(&data, &plan);
+    }
+
+    #[test]
+    fn an_unrecognised_file_whose_content_is_not_covered_blocks_the_delete() {
+        let plan = build_plan(big_photo_folder_fixture(false), &root(), None);
+        assert!(plan.deletes.is_empty());
+        assert!(plan.merges.is_empty());
+    }
+
     #[test]
     fn media_covered_by_scattered_structure_is_deleted_but_documents_are_not() {
         let plan = build_plan(
@@ -886,6 +1498,449 @@ mod tests {
         assert_eq!(plan.deletes[0].src, p("dump/old/deep"));
         assert_eq!(plan.deletes[0].keep, p("pictures/2005"));
         assert!(plan.deletes[0].other_keepers.is_empty());
+    }
+
+    /// Independent safety check, deliberately written without the planner's index: replays
+    /// the whole plan against the rows and verifies that nothing can be lost.
+    fn assert_plan_is_safe(rows: &[FileRow], plan: &Plan) {
+        // junk takes no part in comparisons, so look at the rows with junk folders removed
+        let in_junk = |path: &str| {
+            let parts: Vec<&str> = path.split(SEP).collect();
+            parts[..parts.len() - 1]
+                .iter()
+                .enumerate()
+                .any(|(i, part)| classify::junk_kind(part, i.checked_sub(1).map(|j| parts[j])).is_some())
+        };
+        let all_rows = rows;
+        let rows: Vec<FileRow> = all_rows.iter().filter(|r| !in_junk(&r.path)).cloned().collect();
+        let rows = &rows[..];
+        let under = |dir: &str| -> Vec<&FileRow> {
+            let prefix = format!("{dir}{SEP}");
+            rows.iter().filter(|r| r.path.starts_with(&prefix)).collect()
+        };
+        let hash_at = |path: &str| rows.iter().find(|r| r.path == path).map(|r| r.hash.as_str());
+        let rel = |dir: &str, r: &FileRow| r.path[dir.len() + SEP.len_utf8()..].to_string();
+        let is_content = |r: &FileRow| !classify::is_neutral(&r.path);
+        let paths = |files: &[&FileRow]| files.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+
+        let mut removed: Vec<&str> = Vec::new();
+        let mut protected_by_plan: Vec<&str> = Vec::new();
+
+        for d in &plan.deletes {
+            let src = under(&d.src);
+            let keep = under(&d.keep);
+            let same_place = |r: &FileRow| {
+                hash_at(&format!("{}{SEP}{}", d.keep, rel(&d.src, r))) == Some(r.hash.as_str())
+            };
+            let keep_hashes: HashSet<&str> = keep.iter().map(|r| r.hash.as_str()).collect();
+            let ok = match d.kind {
+                DeleteKind::ExactCopy => {
+                    src.len() == keep.len() && src.iter().all(|r| same_place(r))
+                }
+                DeleteKind::Subset => {
+                    src.iter().filter(|r| is_content(r)).all(|r| same_place(r))
+                        && classify::is_bag(paths(&src).iter().map(String::as_str))
+                }
+                DeleteKind::CoveredCollection => {
+                    src.iter().filter(|r| is_content(r)).all(|r| keep_hashes.contains(r.hash.as_str()))
+                        && classify::is_mostly_media(paths(&src).iter().map(String::as_str))
+                }
+            };
+            assert!(ok, "unsafe {:?} delete of {}", d.kind, d.src);
+            removed.push(&d.src);
+            protected_by_plan.push(&d.keep);
+        }
+
+        for m in &plan.merges {
+            let src = under(&m.from);
+            let into = under(&m.into);
+            let into_hashes: HashSet<&str> = into.iter().map(|r| r.hash.as_str()).collect();
+            let added: HashSet<String> = m.adds.iter().map(|a| a.rel.clone()).collect();
+            assert!(
+                classify::is_bag(paths(&src).iter().map(String::as_str))
+                    && classify::is_bag(paths(&into).iter().map(String::as_str)),
+                "merge touches a folder that is not photos/documents: {}",
+                m.from
+            );
+            for r in src.iter().filter(|r| is_content(r)) {
+                assert!(
+                    into_hashes.contains(r.hash.as_str()) || added.contains(&rel(&m.from, r)),
+                    "merge of {} would lose {}",
+                    m.from,
+                    r.path
+                );
+            }
+            let mut landing: HashSet<&str> = HashSet::new();
+            for a in &m.adds {
+                assert!(
+                    hash_at(&format!("{}{SEP}{}", m.into, a.dest_rel)).is_none(),
+                    "merge would overwrite {}",
+                    a.dest_rel
+                );
+                assert!(landing.insert(&a.dest_rel), "two files land on {}", a.dest_rel);
+            }
+            if m.delete_source {
+                removed.push(&m.from);
+            }
+            protected_by_plan.push(&m.into);
+        }
+
+        for (i, a) in removed.iter().enumerate() {
+            for b in &removed[i + 1..] {
+                assert!(!overlaps(a, b), "{a} and {b} are both removed but overlap");
+            }
+            for k in &protected_by_plan {
+                assert!(!overlaps(a, k), "{a} is removed but is or contains keeper {k}");
+            }
+            for family in &plan.families {
+                for member in &family.members {
+                    assert!(
+                        *a != member && !is_under(a, member),
+                        "{a} is inside protected family member {member}"
+                    );
+                }
+            }
+        }
+
+        // junk is removed outright: it must not overlap anything else the plan removes
+        let junk_dirs: Vec<&str> = plan.junk.iter().map(|j| j.path.as_str()).collect();
+        for j in &junk_dirs {
+            for a in &removed {
+                assert!(!overlaps(j, a), "junk {j} overlaps removed {a}");
+            }
+        }
+
+        // replay: every distinct content must still exist after the removals and copies
+        // (content that lives only in junk folders is the one intended exception)
+        let mut surviving: HashSet<&str> = rows
+            .iter()
+            .filter(|r| !removed.iter().chain(junk_dirs.iter()).any(|d| is_under(&r.path, d)))
+            .map(|r| r.hash.as_str())
+            .collect();
+        for m in &plan.merges {
+            for a in &m.adds {
+                if let Some(hash) = hash_at(&format!("{}{SEP}{}", m.from, a.rel)) {
+                    surviving.insert(hash);
+                }
+            }
+        }
+        for r in rows
+            .iter()
+            .filter(|r| is_content(r) && !junk_dirs.iter().any(|j| is_under(&r.path, j)))
+        {
+            assert!(surviving.contains(r.hash.as_str()), "{} would be lost", r.path);
+        }
+    }
+
+    fn rows_from(items: &[(&str, &str)]) -> Vec<FileRow> {
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|&(a, b)| (a, b, 10)).collect();
+        rows(&borrowed)
+    }
+
+    #[test]
+    fn junk_is_proposed_but_never_serves_as_the_surviving_copy() {
+        let data = rows_from(&[
+            // an ordinary exact-copy pair, with a third copy sitting in the recycle bin
+            ("a/pics/1.jpg", "p1"),
+            ("b/pics/1.jpg", "p1"),
+            ("disk/$RECYCLE.BIN/S-1/1.jpg", "p1"),
+            // a photo whose only other copy is in the recycle bin must stay
+            ("c/solo.jpg", "solo"),
+            ("disk/$RECYCLE.BIN/S-1/solo.jpg", "solo"),
+            // something that exists only in the recycle bin
+            ("disk/$RECYCLE.BIN/S-1/only.jpg", "only"),
+            ("apps/iMovie.app/Contents/MacOS/iMovie", "app1"),
+            ("apps/iMovie.app/Contents/Resources/a.nib", "app2"),
+        ]);
+        let plan = build_plan(data.clone(), &root(), None);
+
+        assert_eq!(plan.deletes.len(), 1, "{:?}", plan.deletes);
+        assert!(plan.deletes[0].src == p("a") || plan.deletes[0].src == p("b"));
+        assert!(!plan.deletes.iter().any(|d| d.src.contains("solo") || d.keep.contains("RECYCLE")));
+
+        let junk: Vec<(&str, u64)> = plan.junk.iter().map(|j| (j.kind.name(), j.unique_bytes)).collect();
+        assert!(junk.contains(&("application bundle (.app)", 20)), "{junk:?}");
+        // 1.jpg and solo.jpg exist elsewhere; only.jpg does not
+        assert!(junk.contains(&("recycle bin, trash or system folder", 10)), "{junk:?}");
+        assert_plan_is_safe(&data, &plan);
+    }
+
+    #[test]
+    fn only_the_derived_folders_of_an_iphoto_library_are_junk() {
+        let plan = build_plan(
+            rows_from(&[
+                ("lib/iPhoto Library/Originals/o.jpg", "o"),
+                ("lib/iPhoto Library/Modified/m.jpg", "m"),
+                ("lib/iPhoto Library/Previews/p.jpg", "p"),
+                ("lib/iPhoto Library/Data.noindex/2010/d.jpg", "d"),
+                ("lib/Reports/Data/report.txt", "r"),
+            ]),
+            &root(),
+            None,
+        );
+        let mut junk: Vec<String> = plan.junk.iter().map(|j| j.path.clone()).collect();
+        junk.sort();
+        assert_eq!(
+            junk,
+            vec![p("lib/iPhoto Library/Data.noindex"), p("lib/iPhoto Library/Previews")]
+        );
+    }
+
+    #[test]
+    fn junk_inside_a_removed_tree_or_under_canon_is_not_listed() {
+        let data = rows_from(&[
+            ("a/proj/1.txt", "t1"),
+            ("a/proj/.Trashes/x", "junk1"),
+            ("b/proj/1.txt", "t1"),
+            ("b/proj/.Trashes/x", "junk2"),
+            ("canon/.Trashes/y", "junk3"),
+            ("canon/keep.txt", "k"),
+        ]);
+        let plan = build_plan(data.clone(), &root(), Some(&p("canon")));
+        assert_eq!(plan.deletes.len(), 1);
+        // the removed copy's junk goes with it; only the surviving copy's junk is listed
+        assert_eq!(plan.junk.len(), 1, "{:?}", plan.junk);
+        assert!(plan.junk[0].path.starts_with(&plan.deletes[0].keep));
+        assert_plan_is_safe(&data, &plan);
+    }
+
+    #[test]
+    fn folders_inside_a_project_are_never_removed_on_their_own() {
+        let mut items: Vec<(String, String)> = Vec::new();
+        let mut add = |path: &str, hash: &str| items.push((path.to_string(), hash.to_string()));
+        for project in ["proj_a", "proj_b"] {
+            add(&format!("work/{project}/Gemfile"), &format!("gemfile-{project}"));
+            add(&format!("work/{project}/app.rb"), &format!("app-{project}"));
+            for i in 1..=4 {
+                add(&format!("work/{project}/vendor/gems/g{i}.rb"), &format!("gem{i}"));
+            }
+        }
+        // a plain backup of proj_a as a whole is fine to remove
+        add("zbackup/proj_a/Gemfile", "gemfile-proj_a");
+        add("zbackup/proj_a/app.rb", "app-proj_a");
+        for i in 1..=4 {
+            add(&format!("zbackup/proj_a/vendor/gems/g{i}.rb"), &format!("gem{i}"));
+        }
+        let borrowed: Vec<(&str, &str)> = items.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let data = rows_from(&borrowed);
+
+        let plan = build_plan(data.clone(), &root(), None);
+
+        assert_eq!(deleted(&plan), vec![p("zbackup/proj_a")]);
+        assert!(!plan.deletes.iter().any(|d| d.src.contains("vendor")));
+        assert_plan_is_safe(&data, &plan);
+    }
+
+    #[test]
+    fn a_git_folder_marks_a_project_too() {
+        let plan = build_plan(
+            rows_from(&[
+                ("x/proj/.git/HEAD", "head"),
+                ("x/proj/src/lib/a.txt", "a"),
+                ("x/proj/src/lib/b.txt", "b"),
+                ("y/other/lib/a.txt", "a"),
+                ("y/other/lib/b.txt", "b"),
+            ]),
+            &root(),
+            None,
+        );
+        assert!(plan.deletes.iter().all(|d| !d.src.contains("proj")), "{:?}", plan.deletes);
+    }
+
+    #[test]
+    fn a_mixed_tree_produces_a_plan_that_loses_nothing() {
+        let mut items: Vec<(String, String)> = Vec::new();
+        let mut add = |path: &str, hash: &str| items.push((path.to_string(), hash.to_string()));
+        // photos: an exact copy, a scattered copy, and a partial overlap
+        for i in 1..=8 {
+            add(&format!("canon/2006/p{i}.jpg"), &format!("ph{i}"));
+            add(&format!("backup1/2006/p{i}.jpg"), &format!("ph{i}"));
+            add(&format!("backup2/flat/q{i}.jpg"), &format!("ph{i}"));
+        }
+        add("backup2/flat/Thumbs.db", "thumbs-a");
+        add("backup1/2006/Thumbs.db", "thumbs-b");
+        // documents contained in a bigger folder
+        for i in 1..=6 {
+            add(&format!("canon/taxes/d{i}.xls"), &format!("dc{i}"));
+            add(&format!("old/taxes/d{i}.xls"), &format!("dc{i}"));
+        }
+        add("canon/taxes/extra.doc", "dc-extra");
+        add("old/readme.bin", "bin1");
+        // a project in versions, plus a backup copy of one version
+        for v in ["proj01", "proj02", "proj03"] {
+            for f in 0..6 {
+                add(&format!("work/{v}/f{f}.rs"), &format!("src{f}"));
+            }
+            add(&format!("work/{v}/g.rs"), &format!("g-{v}"));
+        }
+        for f in 0..6 {
+            add(&format!("zbackup/proj01/f{f}.rs"), &format!("src{f}"));
+        }
+        add("zbackup/proj01/g.rs", "g-proj01");
+        // a merge: keep/ vs zdump/
+        for i in 1..=6 {
+            add(&format!("keep/2005a/f{i}.jpg"), &format!("m{i}"));
+        }
+        for i in 1..=5 {
+            add(&format!("zdump/2005a/f{i}.jpg"), &format!("m{i}"));
+        }
+        add("zdump/2005a/f6.jpg", "m6-edited");
+        add("zdump/2005a/only.jpg", "m-only");
+        add("zdump/setup.bin", "bin2");
+
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|(a, b)| (a.as_str(), b.as_str(), 10)).collect();
+        let data = rows(&borrowed);
+        for canon in [None, Some(p("canon"))] {
+            let plan = build_plan(data.clone(), &root(), canon.as_deref());
+            assert!(!plan.deletes.is_empty() && !plan.merges.is_empty() && !plan.families.is_empty());
+            assert_plan_is_safe(&data, &plan);
+        }
+    }
+
+    fn merge_fixture(ext: &str) -> Vec<FileRow> {
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        for i in 1..=6 {
+            items.push((format!("keep/2005a/f{i}.{ext}"), format!("h{i}"), 10));
+        }
+        items.push((format!("keep/2005a/extra.{ext}"), "hx".to_string(), 10));
+        for i in 1..=5 {
+            items.push((format!("zdump/2005a/f{i}.{ext}"), format!("h{i}"), 10));
+        }
+        // same name as keep/2005a/f6 but different content, and one file keep lacks
+        items.push((format!("zdump/2005a/f6.{ext}"), "h6-edited".to_string(), 10));
+        items.push((format!("zdump/2005a/only.{ext}"), "h-only".to_string(), 10));
+        // keeps the zdump folder itself from being a candidate
+        items.push(("zdump/setup.bin".to_string(), "hb".to_string(), 10));
+        let borrowed: Vec<(&str, &str, u64)> = items
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))
+            .collect();
+        rows(&borrowed)
+    }
+
+    #[test]
+    fn merge_copies_only_missing_files_and_never_overwrites() {
+        let plan = build_plan(merge_fixture("jpg"), &root(), None);
+        assert!(plan.deletes.is_empty());
+        assert_eq!(plan.merges.len(), 1);
+        let m = &plan.merges[0];
+        assert_eq!(m.from, p("zdump/2005a"));
+        assert_eq!(m.into, p("keep/2005a"));
+        assert!(m.delete_source);
+        let adds: Vec<(&str, &str)> = m
+            .adds
+            .iter()
+            .map(|a| (a.rel.as_str(), a.dest_rel.as_str()))
+            .collect();
+        assert_eq!(
+            adds,
+            vec![
+                ("f6.jpg", "f6 (from 2005a).jpg"),
+                ("only.jpg", "only.jpg"),
+            ]
+        );
+        assert_eq!(m.already_present, 5);
+    }
+
+    #[test]
+    fn source_code_folders_are_never_merged() {
+        let plan = build_plan(merge_fixture("rs"), &root(), None);
+        assert!(plan.merges.is_empty());
+        assert!(plan.deletes.is_empty());
+    }
+
+    #[test]
+    fn documents_fully_contained_at_the_same_paths_are_deleted_as_a_subset() {
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        for i in 1..=6 {
+            items.push((format!("keep/taxes/d{i}.xls"), format!("h{i}"), 10));
+            items.push((format!("zold/taxes/d{i}.xls"), format!("h{i}"), 10));
+        }
+        items.push(("keep/taxes/more.doc".to_string(), "hm".to_string(), 10));
+        items.push(("zold/readme.bin".to_string(), "hb".to_string(), 10));
+        let borrowed: Vec<(&str, &str, u64)> = items
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))
+            .collect();
+        let plan = build_plan(rows(&borrowed), &root(), None);
+        assert_eq!(plan.deletes.len(), 1);
+        assert_eq!(plan.deletes[0].src, p("zold/taxes"));
+        assert_eq!(plan.deletes[0].kind, DeleteKind::Subset);
+    }
+
+    #[test]
+    fn merges_go_into_canon_even_when_the_source_is_better_placed() {
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        for i in 1..=6 {
+            items.push((format!("a/pics/f{i}.jpg"), format!("h{i}"), 10));
+            items.push((format!("deep/er/canon/pics/f{i}.jpg"), format!("h{i}"), 10));
+        }
+        items.push(("a/pics/new.jpg".to_string(), "hn".to_string(), 10));
+        items.push(("a/other.bin".to_string(), "hb".to_string(), 10));
+        let borrowed: Vec<(&str, &str, u64)> = items
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))
+            .collect();
+        let plan = build_plan(rows(&borrowed), &root(), Some(&p("deep/er/canon")));
+        assert_eq!(plan.merges.len(), 1);
+        assert_eq!(plan.merges[0].from, p("a/pics"));
+        assert_eq!(plan.merges[0].into, p("deep/er/canon/pics"));
+        assert!(plan.merges[0].into_under_canon);
+    }
+
+    #[test]
+    fn summary_reports_extra_copies_and_lists_large_unhandled_duplicates() {
+        let plan = build_plan(
+            rows(&[
+                ("a/one.zip", "hz", 60_000_000),
+                ("b/two.zip", "hz", 60_000_000),
+                ("c/x/1.txt", "h1", 10),
+                ("d/x/1.txt", "h1", 10),
+            ]),
+            &root(),
+            None,
+        );
+        let opaque = plan.classes.iter().find(|c| c.class == FileClass::Opaque).unwrap();
+        assert_eq!(opaque.extra_bytes, 60_000_000);
+        assert_eq!(opaque.removed_bytes, 0);
+        let docs = plan.classes.iter().find(|c| c.class == FileClass::Document).unwrap();
+        assert_eq!(docs.extra_bytes, 10);
+        assert_eq!(docs.removed_bytes, 10);
+        assert_eq!(plan.reviews.len(), 1);
+        assert_eq!(plan.reviews[0].files.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_name_lost_to_a_delete_is_noted() {
+        let plan = build_plan(
+            rows(&[
+                ("aa/1.jpg", "h1", 10),
+                ("maine vacation/1.jpg", "h1", 10),
+            ]),
+            &root(),
+            None,
+        );
+        assert_eq!(plan.deletes.len(), 1);
+        assert_eq!(plan.deletes[0].src, p("maine vacation"));
+        assert_eq!(plan.deletes[0].dropped_label.as_deref(), Some("maine_vacation"));
+        assert!(render(&plan, &root()).contains("\"maine_vacation\" is not carried by keep"));
+    }
+
+    #[test]
+    fn housekeeping_files_are_never_copied_or_renamed_in_a_merge() {
+        let mut items = merge_fixture("jpg");
+        let mk = |path: &str, hash: &str| FileRow {
+            path: p(path),
+            hash: hash.to_string(),
+            size: 10,
+        };
+        items.push(mk("zdump/2005a/Thumbs.db", "t1"));
+        items.push(mk("zdump/2005a/Picasa.ini", "pi-from"));
+        items.push(mk("keep/2005a/Picasa.ini", "pi-keep"));
+        let plan = build_plan(items, &root(), None);
+        assert_eq!(plan.merges.len(), 1);
+        let adds: Vec<&str> = plan.merges[0].adds.iter().map(|a| a.dest_rel.as_str()).collect();
+        assert_eq!(adds, vec!["f6 (from 2005a).jpg", "only.jpg"]);
     }
 
     #[test]
