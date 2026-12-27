@@ -95,7 +95,15 @@ pub fn scan_directory(
             continue;
         }
         let path = entry.path();
-        let metadata = match fs::metadata(path) {
+        // Symlinks are followed to see whether they point at a file; for everything else the
+        // metadata the directory listing already carries is used (free on Windows, one lstat —
+        // the same cost as a stat — on Unix).
+        let metadata = if file_type.is_symlink() {
+            fs::metadata(path)
+        } else {
+            entry.metadata().map_err(std::io::Error::from)
+        };
+        let metadata = match metadata {
             Ok(m) => m,
             // vanished since the directory was read (e.g. a sync client), or a dangling link
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

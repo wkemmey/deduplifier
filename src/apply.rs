@@ -829,47 +829,67 @@ mod tests {
 
     // -- parsing ---------------------------------------------------------------
 
+    /// A path that is absolute on this platform (Windows needs a drive letter).
+    fn abs(path: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{path}")
+        } else {
+            path.to_string()
+        }
+    }
+
     #[test]
     fn parses_every_block_type_and_ignores_comments_family_and_review() {
-        let text = "\
+        let text = format!(
+            "\
 # a comment
 DELETE
-  src:  /a/one
-  keep: /b/one
+  src:  {}
+  keep: {}
   # evidence
 
 MERGE
-  from: /a/two
-  into: /b/two
+  from: {}
+  into: {}
   delete-source: no
 
 JUNK
-  path: /a/x.app
+  path: {}
 
 FAMILY
-  dir: /a/proj01
-  dir: /a/proj02
+  dir: {}
+  dir: {}
 
 REVIEW
-  file: /a/big.vhd
-";
-        let entries = parse_plan(text).unwrap();
+  file: {}
+",
+            abs("/a/one"),
+            abs("/b/one"),
+            abs("/a/two"),
+            abs("/b/two"),
+            abs("/a/x.app"),
+            abs("/a/proj01"),
+            abs("/a/proj02"),
+            abs("/a/big.vhd"),
+        );
+        let entries = parse_plan(&text).unwrap();
         assert_eq!(
             entries,
             vec![
-                Entry::Delete { src: "/a/one".into(), keep: "/b/one".into(), line: 2 },
-                Entry::Merge { from: "/a/two".into(), into: "/b/two".into(), delete_source: false, line: 7 },
-                Entry::Junk { path: "/a/x.app".into(), line: 12 },
+                Entry::Delete { src: abs("/a/one").into(), keep: abs("/b/one").into(), line: 2 },
+                Entry::Merge { from: abs("/a/two").into(), into: abs("/b/two").into(), delete_source: false, line: 7 },
+                Entry::Junk { path: abs("/a/x.app").into(), line: 12 },
             ]
         );
     }
 
     #[test]
     fn paths_keep_spaces_and_colons() {
-        let entries = parse_plan("DELETE\n  src:  /My Photos/Megan's: party\n  keep: /b/k\n").unwrap();
+        let (src, keep) = (abs("/My Photos/Megan's: party"), abs("/b/k"));
+        let entries = parse_plan(&format!("DELETE\n  src:  {src}\n  keep: {keep}\n")).unwrap();
         assert_eq!(
             entries,
-            vec![Entry::Delete { src: "/My Photos/Megan's: party".into(), keep: "/b/k".into(), line: 1 }]
+            vec![Entry::Delete { src: src.into(), keep: keep.into(), line: 1 }]
         );
     }
 
