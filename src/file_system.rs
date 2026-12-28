@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use walkdir::WalkDir;
@@ -21,14 +21,24 @@ pub fn move_file(from: &Path, to: &Path) -> Result<()> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(_) => {
-            // rename failed — likely a cross-device move; fall back to copy-then-delete
-            fs::copy(from, to).with_context(|| {
+            // rename failed — likely a cross-device move. Copy without overwriting (keeping the
+            // mtime), prove the copy is identical, and only then remove the original.
+            copy_new_file(from, to).with_context(|| {
                 format!(
                     "copying {} -> {} (cross-device move)",
                     from.display(),
                     to.display()
                 )
             })?;
+            let same = crate::hashing::compute_file_hash(from)? == crate::hashing::compute_file_hash(to)?;
+            if !same {
+                let _ = fs::remove_file(to);
+                anyhow::bail!(
+                    "the copy of {} at {} does not match; the original was kept",
+                    from.display(),
+                    to.display()
+                );
+            }
             fs::remove_file(from).with_context(|| {
                 format!("deleting source {} after cross-device move", from.display())
             })
@@ -109,6 +119,53 @@ pub fn delete_empty_subdirs(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Move `path` (a file or a folder) into the quarantine folder `dir` under a numbered name
+/// (`00000_<name>`) and note where it came from in `dir/manifest.txt`. Nothing is destroyed:
+/// restoring is moving it back. A folder must be on the same filesystem as `dir`; a file is
+/// copied across if it is not.
+pub fn quarantine(path: &Path, dir: &Path) -> Result<PathBuf> {
+    use std::io::Write;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("item")
+        .to_string();
+    // number from the items already there, not counting the manifest
+    let mut n = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name() != "manifest.txt")
+        .count();
+    let dest = loop {
+        let candidate = dir.join(format!("{n:05}_{base}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        n += 1;
+    };
+    if path.is_dir() {
+        fs::rename(path, &dest).with_context(|| {
+            format!(
+                "moving {} into the quarantine folder (it must be on the same filesystem)",
+                path.display()
+            )
+        })?;
+    } else {
+        move_file(path, &dest)?;
+    }
+    let mut manifest = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("manifest.txt"))?;
+    writeln!(
+        manifest,
+        "{}\t{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        path.display()
+    )?;
+    Ok(dest)
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -164,6 +221,35 @@ mod tests {
 
         assert!(!src.exists());
         assert!(dst.exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_cross_device_move_keeps_mtime_and_never_overwrites() {
+        // /dev/shm is a different filesystem from the temp dir on most Linux systems;
+        // where it is not, this just exercises the rename path
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let other = tempfile::tempdir_in(shm).unwrap();
+        let src = dir.path().join("a.jpg");
+        fs::write(&src, b"hello").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_300_000_000);
+        fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+
+        let dst = other.path().join("b.jpg");
+        move_file(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"hello");
+        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), old);
+
+        // an existing destination is never replaced
+        fs::write(&src, b"new").unwrap();
+        assert!(move_file(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"hello");
+        assert!(src.exists());
     }
 
     #[test]

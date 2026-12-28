@@ -17,14 +17,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use walkdir::WalkDir;
 
-use crate::{classify, db, file_system, hashing, plan, utils};
+use crate::{classify, db, file_system, hashing, photos, plan, utils};
 
 const SEP: char = std::path::MAIN_SEPARATOR;
 /// How many offending files are named in an error message.
@@ -51,6 +50,12 @@ pub enum Entry {
         path: PathBuf,
         line: usize,
     },
+    Sort {
+        from: PathBuf,
+        into: PathBuf,
+        canon: PathBuf,
+        line: usize,
+    },
 }
 
 impl Entry {
@@ -59,6 +64,7 @@ impl Entry {
             Entry::Delete { src, line, .. } => format!("DELETE {} (line {line})", src.display()),
             Entry::Merge { from, line, .. } => format!("MERGE {} (line {line})", from.display()),
             Entry::Junk { path, line } => format!("JUNK {} (line {line})", path.display()),
+            Entry::Sort { from, line, .. } => format!("SORT {} (line {line})", from.display()),
         }
     }
 }
@@ -148,8 +154,17 @@ pub fn parse_plan(text: &str) -> std::result::Result<Vec<Entry>, Vec<String>> {
                     entries.push(Entry::Junk { path, line: block.line });
                 }
             }
+            "SORT" => {
+                let from = take_path(block, "from", &mut errors);
+                let into = take_path(block, "into", &mut errors);
+                let canon = take_path(block, "canon", &mut errors);
+                reject_unknown(block, &["from", "into", "canon"], &mut errors);
+                if let (Some(from), Some(into), Some(canon)) = (from, into, canon) {
+                    entries.push(Entry::Sort { from, into, canon, line: block.line });
+                }
+            }
             other => errors.push(format!(
-                "line {}: unknown block type `{other}` (expected DELETE, MERGE, JUNK, FAMILY or REVIEW)",
+                "line {}: unknown block type `{other}` (expected DELETE, MERGE, JUNK, SORT, FAMILY or REVIEW)",
                 block.line
             )),
         }
@@ -236,10 +251,21 @@ pub fn validate_shape(entries: &[Entry], options: &Options) -> Vec<String> {
     let mut errors = Vec::new();
     let mut removed: Vec<(&Path, String, bool)> = Vec::new(); // (path, label, is_junk)
     let mut kept: Vec<(&Path, String)> = Vec::new();
+    let mut sorted: Vec<(&Path, String)> = Vec::new();
 
     for entry in entries {
         let label = entry.describe();
         match entry {
+            Entry::Sort { from, into, canon, .. } => {
+                if !into.starts_with(canon) || into == canon {
+                    errors.push(format!("{label}: into must be a folder inside canon"));
+                }
+                if overlaps(from, canon) || overlaps(from, into) {
+                    errors.push(format!("{label}: from may not overlap canon"));
+                }
+                sorted.push((from, label.clone()));
+                kept.push((into, label));
+            }
             Entry::Delete { src, keep, .. } => {
                 removed.push((src, label.clone(), false));
                 kept.push((keep, label));
@@ -276,6 +302,13 @@ pub fn validate_shape(entries: &[Entry], options: &Options) -> Vec<String> {
         }
     }
     for (path, label, is_junk) in &removed {
+        for (sort_from, sort_label) in &sorted {
+            // junk inside a sorted folder is left alone by the sort; junk above it would take it along
+            let conflict = if *is_junk { sort_from.starts_with(path) } else { overlaps(path, sort_from) };
+            if conflict {
+                errors.push(format!("{label} removes a folder that {sort_label} sorts"));
+            }
+        }
         for (keeper, keeper_label) in &kept {
             // junk inside a keeper may go; anything else overlapping a keeper may not
             let conflict = if *is_junk {
@@ -292,6 +325,35 @@ pub fn validate_shape(entries: &[Entry], options: &Options) -> Vec<String> {
         if let Some(quarantine) = &options.quarantine {
             if overlaps(path, quarantine) {
                 errors.push(format!("{label}: the quarantine folder overlaps it"));
+            }
+        }
+    }
+    for (i, (a, a_label)) in sorted.iter().enumerate() {
+        for (b, b_label) in &sorted[i + 1..] {
+            if overlaps(a, b) {
+                errors.push(format!("{a_label} and {b_label} sort overlapping folders"));
+            }
+        }
+        for (keeper, keeper_label) in &kept {
+            if a_label != keeper_label && overlaps(a, keeper) {
+                errors.push(format!("{a_label} sorts a folder that {keeper_label} depends on"));
+            }
+        }
+        if let Some(quarantine) = &options.quarantine {
+            if overlaps(a, quarantine) {
+                errors.push(format!("{a_label}: the quarantine folder overlaps it"));
+            }
+        }
+    }
+    for entry in entries {
+        if let Entry::Sort { from, into, canon, .. } = entry {
+            for path in [from, into, canon] {
+                if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                    errors.push(format!("{}: `..` is not allowed in paths", entry.describe()));
+                }
+            }
+            if depth(from) < 2 || depth(canon) < 2 {
+                errors.push(format!("{}: a path is too close to the root", entry.describe()));
             }
         }
     }
@@ -342,15 +404,8 @@ fn list_files(dir: &Path) -> Result<Vec<FileInfo>> {
 /// A file's hash: the database's if its size and mtime still match, otherwise re-computed
 /// from the file (and the database refreshed).
 fn verified_hash(conn: &Connection, file: &FileInfo) -> Result<String> {
-    if let Some(record) = db::get_file(conn, &file.path)? {
-        if record.modified == file.mtime && record.size as u64 == file.size {
-            return Ok(record.hash);
-        }
-    }
-    let hash = hashing::compute_file_hash(&file.path)
-        .with_context(|| format!("hashing {}", file.path.display()))?;
-    db::upsert_file(conn, &file.path, &hash, file.size as i64, file.mtime)?;
-    Ok(hash)
+    hashing::verified_hash_of(conn, &file.path, file.size, file.mtime)
+        .with_context(|| format!("hashing {}", file.path.display()))
 }
 
 fn hashes_of(conn: &Connection, files: &[FileInfo]) -> Result<HashSet<String>> {
@@ -401,6 +456,11 @@ pub enum Checked {
         files: usize,
         bytes: u64,
     },
+    /// Photos and videos that will be filed into dated folders.
+    Sort {
+        files: usize,
+        bytes: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -418,7 +478,55 @@ pub fn check_entry(conn: &Connection, entry: &Entry, cache: &mut Cache) -> Resul
             check_merge(conn, from, into, *delete_source, cache)
         }
         Entry::Junk { path, .. } => check_junk(path),
+        Entry::Sort { from, into, canon, .. } => check_sort(from, into, canon),
     }
+}
+
+/// Files `--sort-photos` would take from `from`, and what else is in there. A folder that is
+/// not (almost) all photos and videos is refused: sorting would scatter whatever it was.
+fn check_sort(from: &Path, into: &Path, canon: &Path) -> Result<Checked> {
+    if !from.exists() {
+        return Ok(Checked::AlreadyDone);
+    }
+    if !from.is_dir() || fs::symlink_metadata(from)?.file_type().is_symlink() {
+        bail!("{} is not a plain folder", from.display());
+    }
+    if !canon.is_dir() {
+        bail!("canon {} is not a folder", canon.display());
+    }
+    if overlaps(from, canon) || overlaps(from, into) {
+        bail!("{} overlaps canon", from.display());
+    }
+    let root = utils::path_to_str(from)?.trim_end_matches(SEP).to_string();
+    let (mut photos, mut others, mut bytes) = (0usize, 0usize, 0u64);
+    for entry in WalkDir::new(from).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(path) = utils::path_to_str(entry.path()) else {
+            others += 1;
+            continue;
+        };
+        if plan::junk_folder(path, &root).is_some() || classify::is_neutral(path) {
+            continue;
+        }
+        if classify::is_photo_or_video(path) {
+            photos += 1;
+            bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        } else {
+            others += 1;
+        }
+    }
+    if photos == 0 {
+        return Ok(Checked::AlreadyDone);
+    }
+    if (photos as f64) < plan::SORT_PHOTO_FRACTION * (photos + others) as f64 {
+        bail!(
+            "{} is not (almost) all photos and videos ({others} other files among {photos}); refusing to sort it",
+            from.display()
+        );
+    }
+    Ok(Checked::Sort { files: photos, bytes })
 }
 
 fn check_delete(
@@ -632,6 +740,9 @@ pub struct Outcome {
     pub removed_bytes: u64,
     pub copied_files: usize,
     pub copied_bytes: u64,
+    /// Photos filed into dated folders (SORT).
+    pub moved_files: usize,
+    pub moved_bytes: u64,
 }
 
 /// Re-verify one entry and carry it out (or, with `dry_run`, only report what it would do).
@@ -681,9 +792,73 @@ pub fn run_entry(
                 }
             }
         }
+        (Entry::Sort { from, into, canon, .. }, Checked::Sort { files, bytes }) => {
+            let stats = sort_entry(conn, from, into, canon, options, on_event)?;
+            outcome.moved_files = stats.moved;
+            outcome.moved_bytes = if files == 0 { 0 } else { bytes / files as u64 * stats.moved as u64 };
+            outcome.removed_files = stats.deleted_dups;
+        }
         _ => bail!("internal error: entry and check do not match"),
     }
     Ok(outcome)
+}
+
+/// File the photos in `from` under `into` with their folder names kept as labels, removing
+/// those that already exist under canon, then tidy what is left behind.
+fn sort_entry(
+    conn: &Connection,
+    from: &Path,
+    into: &Path,
+    canon: &Path,
+    options: &Options,
+    on_event: &mut impl FnMut(&str),
+) -> Result<photos::SortStats> {
+    let sort_options = photos::SortOptions {
+        labels: true,
+        dry_run: options.dry_run,
+        quarantine: options.quarantine.clone(),
+        skip_junk: true,
+        label_root: from.parent().map(Path::to_path_buf),
+        dedupe_root: Some(canon.to_path_buf()),
+    };
+    let stats = photos::sort_root_opts(conn, from, into, &sort_options, &mut |_| {})?;
+    let action = match (options.dry_run, options.quarantine.is_some()) {
+        (true, true) => "would be quarantined",
+        (true, false) => "would be removed",
+        (false, true) => "quarantined",
+        (false, false) => "removed",
+    };
+    on_event(&format!(
+        "Sorted {} photos into {} ({} duplicates of photos already under canon, {action})",
+        stats.moved,
+        into.display(),
+        stats.deleted_dups,
+    ));
+    if options.dry_run {
+        return Ok(stats);
+    }
+
+    // Housekeeping files go; anything else stays where it was, and is reported.
+    let mut left = 0usize;
+    for entry in WalkDir::new(from).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        match utils::path_to_str(entry.path()) {
+            Ok(path) if classify::is_neutral(path) => {
+                file_system::delete_file(entry.path())?;
+                db::remove_file(conn, entry.path())?;
+            }
+            _ => left += 1,
+        }
+    }
+    file_system::delete_empty_subdirs(from)?;
+    if fs::remove_dir(from).is_ok() {
+        on_event(&format!("Removed the now-empty {}", from.display()));
+    } else if left > 0 {
+        on_event(&format!("{left} other files remain in {} (not photos or videos, or in junk folders)", from.display()));
+    }
+    Ok(stats)
 }
 
 /// Copy without overwriting, re-hash the copy, and record it in the database.
@@ -732,7 +907,7 @@ fn remove_tree(
 ) -> Result<()> {
     match &options.quarantine {
         Some(dir) => {
-            let dest = quarantine(path, dir)?;
+            let dest = file_system::quarantine(path, dir)?;
             on_event(&format!("Quarantined {} -> {}", path.display(), dest.display()));
         }
         None => {
@@ -741,45 +916,6 @@ fn remove_tree(
         }
     }
     db::remove_subtree(conn, path)
-}
-
-/// Move `path` into `dir` under a numbered name and note where it came from.
-fn quarantine(path: &Path, dir: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("folder")
-        .to_string();
-    // number from the folders already there, not counting the manifest
-    let mut n = fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name() != "manifest.txt")
-        .count();
-    let dest = loop {
-        let candidate = dir.join(format!("{n:05}_{base}"));
-        if !candidate.exists() {
-            break candidate;
-        }
-        n += 1;
-    };
-    fs::rename(path, &dest).with_context(|| {
-        format!(
-            "moving {} into the quarantine folder (it must be on the same filesystem)",
-            path.display()
-        )
-    })?;
-    let mut manifest = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("manifest.txt"))?;
-    writeln!(
-        manifest,
-        "{}\t{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-        path.display()
-    )?;
-    Ok(dest)
 }
 
 // ------------------------------------------------------------------
@@ -1240,5 +1376,201 @@ REVIEW
         // a second run finds everything already done
         let again = apply_all(&conn, &entries, &Options::default()).unwrap();
         assert!(again.iter().all(|o| o.already_done));
+    }
+
+    // -- SORT ------------------------------------------------------------------
+
+    fn sort_entry_for(from: &Path, canon: &Path) -> Entry {
+        Entry::Sort {
+            from: from.to_path_buf(),
+            into: canon.join("pictures"),
+            canon: canon.to_path_buf(),
+            line: 1,
+        }
+    }
+
+    /// Every file under `dir`, relative, with `/` separators.
+    fn tree(dir: &Path) -> Vec<String> {
+        let mut found: Vec<String> = WalkDir::new(dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                e.path()
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn sort_fixture(root: &Path, conn: &Connection) -> (PathBuf, PathBuf) {
+        let from = root.join("old/Maine Vacation");
+        let canon = root.join("canon");
+        write(root, "old/Maine Vacation/IMG_1.jpg", "one");
+        write(root, "old/Maine Vacation/IMG_2.jpg", "two");
+        write(root, "old/Maine Vacation/IMG_3.jpg", "three");
+        write(root, "old/Maine Vacation/Thumbs.db", "t");
+        // IMG_3 is already filed in canon
+        write(root, "canon/pictures/2010/2010-07/2010-07-14/IMG_3.jpg", "three");
+        crate::scan::scan_directory(conn, root, |_, _, _| ()).unwrap();
+        (from, canon)
+    }
+
+    #[test]
+    fn parses_a_sort_block_and_wants_all_three_paths() {
+        let text = format!(
+            "SORT\n  from:  {}\n  into:  {}\n  canon: {}\n  # 3 photos\n",
+            abs("/a/trip"),
+            abs("/c/pictures"),
+            abs("/c")
+        );
+        assert_eq!(
+            parse_plan(&text).unwrap(),
+            vec![Entry::Sort {
+                from: abs("/a/trip").into(),
+                into: abs("/c/pictures").into(),
+                canon: abs("/c").into(),
+                line: 1
+            }]
+        );
+        let missing = format!("SORT\n  from: {}\n  into: {}\n", abs("/a/trip"), abs("/c/pictures"));
+        assert!(parse_plan(&missing).is_err());
+    }
+
+    #[test]
+    fn a_sort_may_not_touch_canon_and_junk_may_only_sit_inside_it() {
+        let options = Options::default();
+        let sort = sort_entry_for(Path::new("/x/a/trip"), Path::new("/x/canon"));
+        assert!(validate_shape(std::slice::from_ref(&sort), &options).is_empty());
+
+        let inside_canon = sort_entry_for(Path::new("/x/canon/trip"), Path::new("/x/canon"));
+        assert!(!validate_shape(&[inside_canon], &options).is_empty());
+
+        let outside_pictures = Entry::Sort {
+            from: "/x/a/trip".into(),
+            into: "/x/elsewhere".into(),
+            canon: "/x/canon".into(),
+            line: 1,
+        };
+        assert!(!validate_shape(&[outside_pictures], &options).is_empty());
+
+        let junk_inside = Entry::Junk { path: "/x/a/trip/.Trashes".into(), line: 2 };
+        assert!(validate_shape(&[sort.clone(), junk_inside], &options).is_empty());
+        let junk_above = Entry::Junk { path: "/x/a".into(), line: 2 };
+        assert!(!validate_shape(&[sort.clone(), junk_above], &options).is_empty());
+        let delete_inside = delete(Path::new("/x/a/trip/sub"), Path::new("/x/b/sub"));
+        assert!(!validate_shape(&[sort, delete_inside], &options).is_empty());
+    }
+
+    #[test]
+    fn sort_files_photos_by_date_with_the_folder_name_and_drops_copies_already_in_canon() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (from, canon) = sort_fixture(dir.path(), &conn);
+        let entry = sort_entry_for(&from, &canon);
+
+        assert!(matches!(check(&conn, &entry), Ok(Checked::Sort { files: 3, .. })));
+        let outcome = run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
+
+        assert_eq!((outcome.moved_files, outcome.removed_files), (2, 1));
+        assert!(!from.exists(), "an emptied folder, even with a Thumbs.db, is removed");
+        let filed: Vec<String> = tree(&canon.join("pictures"))
+            .into_iter()
+            .filter(|p| p != crate::photos::CATALOG_FILE)
+            .collect();
+        assert_eq!(filed.len(), 3, "{filed:?}");
+        assert!(filed.iter().any(|p| p.ends_with("maine_vacation/IMG_1.jpg")), "{filed:?}");
+        assert!(filed.iter().any(|p| p.ends_with("maine_vacation/IMG_2.jpg")), "{filed:?}");
+        // the copy already in canon is the one that stays, and picks up the better label
+        assert_eq!(filed.iter().filter(|p| p.contains("IMG_3")).count(), 1);
+        assert!(filed.contains(&"2010/2010-07/2010-07-14/maine_vacation/IMG_3.jpg".to_string()), "{filed:?}");
+
+        let again = run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
+        assert!(again.already_done);
+    }
+
+    #[test]
+    fn a_sort_dry_run_and_a_quarantined_sort_behave() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (from, canon) = sort_fixture(dir.path(), &conn);
+        let entry = sort_entry_for(&from, &canon);
+
+        let dry = Options { dry_run: true, ..Options::default() };
+        let outcome = run_entry(&conn, &entry, &dry, &mut |_| ()).unwrap();
+        assert_eq!((outcome.moved_files, outcome.removed_files), (2, 1));
+        assert!(from.join("IMG_1.jpg").exists() && from.join("IMG_3.jpg").exists());
+        assert!(!canon.join("pictures/albums_catalog.txt").exists());
+
+        let q = dir.path().join("quarantine");
+        let options = Options { quarantine: Some(q.clone()), ..Options::default() };
+        run_entry(&conn, &entry, &options, &mut |_| ()).unwrap();
+        assert!(!from.join("IMG_3.jpg").exists());
+        assert!(tree(&q).iter().any(|p| p.ends_with("IMG_3.jpg")), "{:?}", tree(&q));
+    }
+
+    #[test]
+    fn a_sort_is_refused_for_a_folder_that_is_not_photos_and_leaves_other_files_alone() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let root = dir.path();
+        write(root, "canon/x.txt", "x");
+        for i in 0..4 {
+            write(root, &format!("mixed/IMG_{i}.jpg"), &format!("p{i}"));
+        }
+        write(root, "mixed/report.docx", "doc");
+        let refused = check(&conn, &sort_entry_for(&root.join("mixed"), &root.join("canon")));
+        assert!(refused.is_err(), "{refused:?}");
+
+        // junk folders inside are skipped by the sort and so survive it
+        write(root, "trip/IMG_1.jpg", "a");
+        write(root, "trip/IMG_2.jpg", "b");
+        write(root, "trip/.Trashes/IMG_9.jpg", "c");
+        let entry = sort_entry_for(&root.join("trip"), &root.join("canon"));
+        run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
+        assert!(root.join("trip/.Trashes/IMG_9.jpg").exists());
+        assert!(!root.join("trip/IMG_1.jpg").exists());
+    }
+
+    #[test]
+    fn a_planned_sort_round_trips_through_the_plan_file() {
+        use crate::{plan, scan};
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let conn = open_db();
+        // photos must look like photos to the planner: big enough, and at least three
+        let big = |tag: &str| format!("{tag}{}", "x".repeat(150_000));
+        write(root, "canon/notes.txt", "n");
+        for i in 1..=4 {
+            write(root, &format!("old/Altofer Wedding/IMG_{i}.jpg"), &big(&format!("p{i}")));
+        }
+        write(root, "old/readme.bin", "r");
+        scan::scan_directory(&conn, root, |_, _, _| ()).unwrap();
+        let rows: Vec<plan::FileRow> = db::all_files(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|r| plan::FileRow { path: r.path, hash: r.hash, size: r.size as u64 })
+            .collect();
+        let roots = vec![root.display().to_string()];
+        let canon = root.join("canon").display().to_string();
+        let text = plan::render(&plan::build_plan(rows, &roots, Some(&canon)), &roots);
+        assert!(text.contains("\nSORT\n"), "{text}");
+
+        let entries = parse_plan(&text).unwrap();
+        let checked = check_all(&conn, &entries, &Options::default()).unwrap();
+        assert_eq!(checked.len(), entries.len());
+        apply_all(&conn, &entries, &Options::default()).unwrap();
+
+        let filed = tree(&root.join("canon/pictures"));
+        assert_eq!(filed.iter().filter(|p| p.contains("altofer_wedding/IMG_")).count(), 4, "{filed:?}");
+        assert!(!root.join("old/Altofer Wedding").exists());
+        assert!(root.join("old/readme.bin").exists());
     }
 }

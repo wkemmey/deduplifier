@@ -42,6 +42,28 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "mpeg", "3gp", "mts", "m2ts", "mkv", "mod", "mp3", "m4a", "aac", "flac", "wav", "ogg", "wma",
 ];
 
+/// Photos and video: what `--sort-photos` files by date. Narrower than `MEDIA_EXTENSIONS`,
+/// which also holds music.
+const PHOTO_VIDEO_EXTENSIONS: &[&str] = &[
+    // images
+    "jpg", "jpeg", "png", "gif", "heic", "heif", "tiff", "tif", "bmp", "webp", "cr2", "cr3", "nef",
+    "arw", "dng", "orf", "rw2", // video
+    "mp4", "mov", "avi", "mkv", "m4v", "3gp", "mts", "m2ts",
+    // camera thumbnails (accompany .avi on Canon cameras)
+    "thm",
+];
+
+pub fn is_photo_or_video(path: &str) -> bool {
+    extension_lower(path).is_some_and(|e| PHOTO_VIDEO_EXTENSIONS.contains(&e.as_str()))
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "avi", "mkv", "m4v", "3gp", "mts", "m2ts"];
+
+/// A photo rather than a video (camera thumbnails count as photos).
+pub fn is_still_image(path: &str) -> bool {
+    is_photo_or_video(path) && !extension_lower(path).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.as_str()))
+}
+
 const DOCUMENT_EXTENSIONS: &[&str] = &[
     "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "rtf", "odt", "ods", "odp", "csv",
     "pub", "vsd", "vsdx", "md",

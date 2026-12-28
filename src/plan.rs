@@ -54,6 +54,17 @@ const MAX_LISTED_ADDS: usize = 100;
 const MAX_REVIEWS: usize = 25;
 const MIN_REVIEW_BYTES: u64 = 50_000_000;
 const MAX_REVIEW_PATHS: usize = 6;
+/// A folder is sorted into the photo tree only if it holds at least this many files…
+const MIN_SORT_FILES: usize = 3;
+/// …at least this fraction of them are photos or video…
+pub const SORT_PHOTO_FRACTION: f64 = 0.99;
+/// …and they average at least this size. Web graphics, icons and album art are small;
+/// camera photos and video are not.
+const MIN_SORT_MEAN_BYTES: u64 = 100_000;
+/// How many labels are named in a SORT block's evidence.
+const MAX_SORT_LABELS: usize = 3;
+/// Where, under canon, sorted photos go: `<canon>/pictures/YYYY/YYYY-MM/YYYY-MM-DD/[label/]`.
+const PICTURES_DIR: &str = "pictures";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -113,6 +124,23 @@ pub struct Merge {
     pub dropped_label: Option<String>,
 }
 
+/// A folder of photos or video to be filed into the dated photo tree under canon. Applying
+/// it runs the same sort as `--sort-photos --labels`, with every claim verified first.
+#[derive(Debug, Clone)]
+pub struct Sort {
+    pub from: String,
+    /// The root of the dated tree: `<canon>/pictures`.
+    pub into: String,
+    pub canon: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// Files whose content already exists under canon, so only the label might be kept.
+    pub already_in_canon: usize,
+    pub already_bytes: u64,
+    /// The most common folder-name labels, with how many photos each would label.
+    pub labels: Vec<(String, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Family {
     pub members: Vec<String>,
@@ -155,6 +183,7 @@ pub struct Plan {
     pub deletes: Vec<Delete>,
     pub merges: Vec<Merge>,
     pub junk: Vec<Junk>,
+    pub sorts: Vec<Sort>,
     pub families: Vec<Family>,
     pub reviews: Vec<Review>,
     pub classes: Vec<ClassRow>,
@@ -193,7 +222,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 /// A set of directory paths supporting ancestor and descendant queries.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PathSet(BTreeSet<String>);
 
 impl PathSet {
@@ -451,6 +480,12 @@ enum Action {
         already_present: usize,
         add_bytes: u64,
     },
+    /// File the photos into the dated tree under canon.
+    Sort {
+        already_in_canon: usize,
+        already_bytes: u64,
+        labels: Vec<(String, usize)>,
+    },
 }
 
 struct Candidate {
@@ -583,6 +618,17 @@ fn find_candidates(
         }
 
         let files = &index.files[range.clone()];
+
+        // With a canon, photo folders are filed into the dated photo tree under it instead of
+        // being deleted or merged: that keeps their folder names as labels, which a plain
+        // delete would lose.
+        if let Some(canon) = canon {
+            if is_photo_folder(files) {
+                accepted.insert(dir);
+                candidates.push(sort_candidate(index, dir, files, canon));
+                continue;
+            }
+        }
         let found = {
             let exact = find_exact_copies(index, dir, range.clone());
             if !exact.is_empty() {
@@ -630,6 +676,65 @@ fn find_candidates(
         });
     }
     candidates
+}
+
+/// A folder that is, as far as the file names and sizes can tell, photos or video from a
+/// camera or phone: enough files, almost all of them photos/video (mostly stills), and big ones on average.
+fn is_photo_folder(files: &[File]) -> bool {
+    let content = substantive(files);
+    let photos: Vec<&File> = content
+        .iter()
+        .copied()
+        .filter(|f| classify::is_photo_or_video(&f.path))
+        .collect();
+    if content.len() < MIN_SORT_FILES || (photos.len() as f64) < SORT_PHOTO_FRACTION * content.len() as f64 {
+        return false;
+    }
+    let bytes: u64 = photos.iter().map(|f| f.size).sum();
+    // a folder of nothing but video (a film's extras, screen recordings) is not a photo album
+    let stills = photos.iter().filter(|f| classify::is_still_image(&f.path)).count();
+    stills * 2 >= photos.len() && bytes / photos.len() as u64 >= MIN_SORT_MEAN_BYTES
+}
+
+/// The dated photo tree under `canon`.
+fn pictures_root(canon: &str) -> String {
+    format!("{canon}{SEP}{PICTURES_DIR}")
+}
+
+fn sort_candidate(index: &Index, dir: &str, files: &[File], canon: &str) -> Candidate {
+    let content = substantive(files);
+    let (mut already, mut already_bytes) = (0usize, 0u64);
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    // labels are never taken from the folder's parent or above, so its own name can be one
+    let label_roots: Vec<String> = parent(dir).map(|p| vec![p.to_string()]).unwrap_or_default();
+    for f in &content {
+        let in_canon = index.locations[f.hash as usize].iter().any(|&li| {
+            let path = index.files[li as usize].path.as_str();
+            is_under(path, canon) && !is_under(path, dir)
+        });
+        if in_canon {
+            already += 1;
+            already_bytes += f.size;
+        }
+        if let Some(label) = labels::label_for_file(&f.path, &label_roots) {
+            *label_counts.entry(label).or_default() += 1;
+        }
+    }
+    let mut labels: Vec<(String, usize)> = label_counts.into_iter().collect();
+    labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    labels.truncate(MAX_SORT_LABELS);
+
+    Candidate {
+        dir: dir.to_string(),
+        keepers: Vec::new(),
+        action: Action::Sort {
+            already_in_canon: already,
+            already_bytes,
+            labels,
+        },
+        files: content.len(),
+        bytes: content.iter().map(|f| f.size).sum(),
+    }
 }
 
 /// `rel` with ` (from <name>)` inserted before the extension, made unique among `taken` and
@@ -854,14 +959,37 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
         removable.insert(&cand.dir);
     }
     let mut deleted = PathSet::default();
+    let mut sorted = PathSet::default();
     let mut kept = PathSet::default();
     let mut deletes = Vec::new();
     let mut merges = Vec::new();
+    let mut sorts = Vec::new();
     for cand in candidates {
-        if deleted.overlaps(&cand.dir) || kept.overlaps(&cand.dir) {
+        if deleted.overlaps(&cand.dir) || sorted.overlaps(&cand.dir) || kept.overlaps(&cand.dir) {
             continue;
         }
-        let usable = |k: &&String| !deleted.overlaps(k);
+        if let Action::Sort {
+            already_in_canon,
+            already_bytes,
+            labels,
+        } = cand.action
+        {
+            // Photos are moved out of the folder; it must not be anything another entry keeps.
+            let Some(canon) = canon else { continue };
+            sorted.insert(&cand.dir);
+            sorts.push(Sort {
+                from: cand.dir.clone(),
+                into: pictures_root(canon),
+                canon: canon.to_string(),
+                files: cand.files,
+                bytes: cand.bytes,
+                already_in_canon,
+                already_bytes,
+                labels,
+            });
+            continue;
+        }
+        let usable = |k: &&String| !deleted.overlaps(k) && !sorted.overlaps(k);
         // Reusing a tree that is already protected pins nothing new; after that prefer trees
         // that are not themselves up for removal.
         let Some(keep) = cand
@@ -884,7 +1012,7 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
                 other_keepers: cand
                     .keepers
                     .iter()
-                    .filter(|k| *k != keep && !deleted.overlaps(k))
+                    .filter(|k| *k != keep && !deleted.overlaps(k) && !sorted.overlaps(k))
                     .cloned()
                     .collect(),
                 kind,
@@ -909,10 +1037,13 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
                 into_under_canon: in_canon(keep),
                 dropped_label,
             }),
+            // handled above, before a keeper is chosen
+            Action::Sort { .. } => continue,
         }
     }
 
     // Junk already inside a removed tree is covered by that removal; junk under canon stays.
+    // (Junk inside a folder being sorted stays too: sorting moves photos, not the junk.)
     junk.retain(|j| {
         !deleted.has_ancestor_or_self(&j.path)
             && !canon.is_some_and(|c| overlaps(c, &j.path))
@@ -920,11 +1051,17 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
     });
     junk.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
 
-    let (classes, reviews) = summarize(&index, &deleted);
+    // For the duplicate statistics, the photos in sorted folders count as moved away.
+    let mut gone = deleted.clone();
+    for sort in &sorts {
+        gone.insert(&sort.from);
+    }
+    let (classes, reviews) = summarize(&index, &gone);
     Plan {
         deletes,
         merges,
         junk,
+        sorts,
         families,
         reviews,
         classes,
@@ -1132,6 +1269,8 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     let _ = writeln!(out, "#   FAMILY  dirs that look like versions of one thing; nothing inside is touched.");
     let _ = writeln!(out, "#   JUNK    path: is regenerable or system clutter (apps, previews, recycle bins); removed outright.");
     let _ = writeln!(out, "#           Unlike the others, no other copy is kept; the evidence says how much exists nowhere else.");
+    let _ = writeln!(out, "#   SORT    the photos in from: are filed into dated folders under into: (like --sort-photos --labels),");
+    let _ = writeln!(out, "#           keeping a folder name worth keeping as a label; copies already under canon are removed from here.");
     let _ = writeln!(out, "#   REVIEW  duplicates this plan does not handle; informational only.");
     let _ = writeln!(out, "#");
     let _ = writeln!(out, "# Scanned roots:");
@@ -1140,10 +1279,11 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     }
     let _ = writeln!(
         out,
-        "# Summary: {} DELETE, {} MERGE and {} JUNK entries reclaiming {}; {} FAMILY groups protected.",
+        "# Summary: {} DELETE, {} MERGE, {} JUNK and {} SORT entries reclaiming {}; {} FAMILY groups protected.",
         plan.deletes.len(),
         plan.merges.len(),
         plan.junk.len(),
+        plan.sorts.len(),
         fmt_bytes(plan.reclaimable_bytes()),
         plan.families.len()
     );
@@ -1262,6 +1402,28 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
                 "  # {} of this exists nowhere else outside junk folders",
                 fmt_bytes(j.unique_bytes)
             );
+        }
+    }
+
+    let _ = writeln!(out, "\n# ===================== SORT =====================");
+    for s in &plan.sorts {
+        let _ = writeln!(out, "\nSORT");
+        let _ = writeln!(out, "  from:  {}", s.from);
+        let _ = writeln!(out, "  into:  {}", s.into);
+        let _ = writeln!(out, "  canon: {}", s.canon);
+        let _ = writeln!(out, "  # {} photos/videos, {}", s.files, fmt_bytes(s.bytes));
+        let _ = writeln!(
+            out,
+            "  # {} ({}) already exist under canon and are removed from here; the other {} are moved into dated folders",
+            s.already_in_canon,
+            fmt_bytes(s.already_bytes),
+            s.files - s.already_in_canon
+        );
+        if s.labels.is_empty() {
+            let _ = writeln!(out, "  # no folder name worth keeping as a label");
+        } else {
+            let labels: Vec<String> = s.labels.iter().map(|(l, n)| format!("{l} ({n})")).collect();
+            let _ = writeln!(out, "  # labels: {}", labels.join(", "));
         }
     }
 
@@ -1616,6 +1778,28 @@ mod tests {
             }
         }
 
+        // sorted folders: the "already under canon" claim must be true, and nothing else in
+        // the plan may remove or rely on the folder the photos are moved out of
+        for s in &plan.sorts {
+            let from_files = under(&s.from);
+            let canon_hashes: HashSet<&str> = under(&s.canon)
+                .iter()
+                .filter(|r| !is_under(&r.path, &s.from))
+                .map(|r| r.hash.as_str())
+                .collect();
+            let content: Vec<&&FileRow> = from_files.iter().filter(|r| is_content(r)).collect();
+            let already = content.iter().filter(|r| canon_hashes.contains(r.hash.as_str())).count();
+            assert_eq!(already, s.already_in_canon, "wrong already-in-canon count for {}", s.from);
+            assert_eq!(s.into, format!("{}{SEP}pictures", s.canon));
+            assert!(!overlaps(&s.from, &s.canon), "{} must be outside canon", s.from);
+            for a in &removed {
+                assert!(!overlaps(&s.from, a), "sort of {} overlaps removed {a}", s.from);
+            }
+            for k in &protected_by_plan {
+                assert!(!overlaps(&s.from, k), "sort of {} overlaps keeper {k}", s.from);
+            }
+        }
+
         // junk is removed outright: it must not overlap anything else the plan removes
         let junk_dirs: Vec<&str> = plan.junk.iter().map(|j| j.path.as_str()).collect();
         for j in &junk_dirs {
@@ -1649,6 +1833,151 @@ mod tests {
     fn rows_from(items: &[(&str, &str)]) -> Vec<FileRow> {
         let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|&(a, b)| (a, b, 10)).collect();
         rows(&borrowed)
+    }
+
+    const PHOTO: u64 = 5_000_000;
+
+    fn photo_rows(items: &[(&str, &str)]) -> Vec<FileRow> {
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|&(a, b)| (a, b, PHOTO)).collect();
+        rows(&borrowed)
+    }
+
+    #[test]
+    fn with_a_canon_photo_folders_are_sorted_into_canon_pictures_not_deleted() {
+        let data = photo_rows(&[
+            ("a/Maine Vacation/IMG_1.jpg", "h1"),
+            ("a/Maine Vacation/IMG_2.jpg", "h2"),
+            ("a/Maine Vacation/IMG_3.jpg", "h3"),
+            ("a/readme.bin", "r"),
+            // an identical copy elsewhere, and one of the photos already in canon's tree
+            ("b/trip/IMG_1.jpg", "h1"),
+            ("b/trip/IMG_2.jpg", "h2"),
+            ("b/trip/IMG_3.jpg", "h3"),
+            ("b/readme.bin", "r2"),
+            ("canon/pictures/2010/2010-07/2010-07-14/IMG_1.jpg", "h1"),
+            ("canon/notes.txt", "n"),
+        ]);
+
+        let plan = build_plan(data.clone(), &root(), Some(&p("canon")));
+
+        assert!(plan.deletes.is_empty() && plan.merges.is_empty(), "{:?}", plan.deletes);
+        let mut froms: Vec<&str> = plan.sorts.iter().map(|s| s.from.as_str()).collect();
+        froms.sort();
+        assert_eq!(froms, vec![p("a/Maine Vacation"), p("b/trip")]);
+        let maine = plan.sorts.iter().find(|s| s.from.ends_with("Maine Vacation")).unwrap();
+        assert_eq!(maine.into, p("canon/pictures"));
+        assert_eq!(maine.canon, p("canon"));
+        assert_eq!((maine.files, maine.already_in_canon), (3, 1));
+        assert_eq!(maine.labels, vec![("maine_vacation".to_string(), 3)]);
+        // the planner never touches what is under canon
+        assert!(plan.sorts.iter().all(|s| !s.from.starts_with(&p("canon"))));
+        assert_plan_is_safe(&data, &plan);
+    }
+
+    #[test]
+    fn the_event_folder_itself_supplies_the_label() {
+        let plan = build_plan(
+            photo_rows(&[
+                ("old/Megan's birthday/IMG_1.jpg", "h1"),
+                ("old/Megan's birthday/IMG_2.jpg", "h2"),
+                ("old/Megan's birthday/IMG_3.jpg", "h3"),
+                ("old/other.bin", "o"),
+                ("canon/x.txt", "x"),
+            ]),
+            &root(),
+            Some(&p("canon")),
+        );
+        assert_eq!(plan.sorts.len(), 1);
+        assert_eq!(plan.sorts[0].labels, vec![("megans_birthday".to_string(), 3)]);
+    }
+
+    #[test]
+    fn without_a_canon_nothing_is_sorted_and_photo_folders_are_deleted_as_before() {
+        let plan = build_plan(
+            photo_rows(&[
+                ("a/trip/IMG_1.jpg", "h1"),
+                ("a/trip/IMG_2.jpg", "h2"),
+                ("a/trip/IMG_3.jpg", "h3"),
+                ("b/trip/IMG_1.jpg", "h1"),
+                ("b/trip/IMG_2.jpg", "h2"),
+                ("b/trip/IMG_3.jpg", "h3"),
+            ]),
+            &root(),
+            None,
+        );
+        assert!(plan.sorts.is_empty());
+        assert_eq!(plan.deletes.len(), 1);
+    }
+
+    #[test]
+    fn only_folders_that_look_like_camera_photos_are_sorted() {
+        let small: Vec<(&str, &str, u64)> = vec![
+            // web graphics: tiny
+            ("site/icons/a.png", "i1", 4_000),
+            ("site/icons/b.png", "i2", 4_000),
+            ("site/icons/c.png", "i3", 4_000),
+            ("site/readme.bin", "r", 10),
+        ];
+        let mut data = rows(&small);
+        // music with a cover: not photos
+        data.extend(photo_rows(&[
+            ("music/album/01.mp3", "m1"),
+            ("music/album/02.mp3", "m2"),
+            ("music/album/03.mp3", "m3"),
+            ("music/album/cover.jpg", "c"),
+            // too few files
+            ("few/IMG_1.jpg", "f1"),
+            ("few/IMG_2.jpg", "f2"),
+            ("few/x.bin", "x"),
+            ("canon/x.txt", "x2"),
+            // film extras: all video
+            ("movies/Frozen/videos/a.m4v", "v1"),
+            ("movies/Frozen/videos/b.m4v", "v2"),
+            ("movies/Frozen/videos/c.m4v", "v3"),
+        ]));
+
+        let plan = build_plan(data, &root(), Some(&p("canon")));
+
+        assert!(plan.sorts.is_empty(), "{:?}", plan.sorts);
+    }
+
+    #[test]
+    fn photos_inside_a_source_project_are_not_sorted_out_of_it() {
+        let plan = build_plan(
+            photo_rows(&[
+                ("work/app/Gemfile", "g"),
+                ("work/app/assets/IMG_1.jpg", "h1"),
+                ("work/app/assets/IMG_2.jpg", "h2"),
+                ("work/app/assets/IMG_3.jpg", "h3"),
+                ("canon/x.txt", "x"),
+            ]),
+            &root(),
+            Some(&p("canon")),
+        );
+        assert!(plan.sorts.is_empty(), "{:?}", plan.sorts);
+    }
+
+    #[test]
+    fn junk_inside_a_sorted_folder_is_still_listed_and_the_sort_is_rendered() {
+        let data = photo_rows(&[
+            ("a/trip/IMG_1.jpg", "h1"),
+            ("a/trip/IMG_2.jpg", "h2"),
+            ("a/trip/IMG_3.jpg", "h3"),
+            ("a/trip/.Trashes/gone.jpg", "h9"),
+            ("a/other.bin", "o"),
+            ("canon/x.txt", "x"),
+        ]);
+
+        let plan = build_plan(data.clone(), &root(), Some(&p("canon")));
+
+        assert_eq!(plan.sorts.len(), 1);
+        assert_eq!(plan.junk.len(), 1);
+        assert!(plan.junk[0].path.starts_with(&plan.sorts[0].from));
+        let text = render(&plan, &root());
+        assert!(text.contains("\nSORT\n  from:  "), "{text}");
+        assert!(text.contains(&format!("  into:  {}", p("canon/pictures"))));
+        assert!(text.contains(&format!("  canon: {}", p("canon"))));
+        assert_plan_is_safe(&data, &plan);
     }
 
     #[test]

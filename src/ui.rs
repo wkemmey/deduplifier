@@ -147,11 +147,12 @@ pub fn run_plan(
     std::fs::write(out, plan::render(&result, &roots))?;
 
     println!(
-        "Wrote {}: {} DELETE, {} MERGE and {} JUNK entries reclaiming {}, {} FAMILY groups protected, {} REVIEW items.",
+        "Wrote {}: {} DELETE, {} MERGE, {} JUNK and {} SORT entries reclaiming {}, {} FAMILY groups protected, {} REVIEW items.",
         out.display(),
         result.deletes.len(),
         result.merges.len(),
         result.junk.len(),
+        result.sorts.len(),
         plan::fmt_bytes(result.reclaimable_bytes()),
         result.families.len(),
         result.reviews.len()
@@ -196,10 +197,15 @@ pub fn run_apply(
 
     let (mut removed_files, mut removed_bytes, mut copied_files, mut copied_bytes, mut done) =
         (0usize, 0u64, 0usize, 0u64, 0usize);
+    let (mut sort_files, mut sort_bytes) = (0usize, 0u64);
     let mut already_in_place = 0usize;
     for result in &checked {
         match result {
             apply::Checked::AlreadyDone => done += 1,
+            apply::Checked::Sort { files, bytes } => {
+                sort_files += files;
+                sort_bytes += bytes;
+            }
             apply::Checked::Delete { files, bytes } | apply::Checked::Junk { files, bytes } => {
                 removed_files += files;
                 removed_bytes += bytes;
@@ -222,7 +228,20 @@ pub fn run_apply(
         if options.quarantine.is_some() { "quarantine" } else { "delete" },
         plan::fmt_bytes(removed_bytes)
     );
+    if sort_files > 0 {
+        println!(
+            "To sort: {sort_files} photos/videos ({}) into dated folders under each SORT entry's into: folder; copies already under canon are {}.",
+            plan::fmt_bytes(sort_bytes),
+            if options.quarantine.is_some() { "quarantined" } else { "deleted" }
+        );
+    }
     if options.dry_run {
+        for (entry, result) in entries.iter().zip(&checked) {
+            if matches!(result, apply::Checked::Sort { .. }) {
+                println!("{}", entry.describe());
+                apply::run_entry(conn, entry, options, &mut |message| println!("  {message}"))?;
+            }
+        }
         println!("Dry run: nothing was changed.");
         return Ok(());
     }
@@ -257,11 +276,13 @@ pub fn run_apply(
         totals.removed_bytes += outcome.removed_bytes;
         totals.copied_files += outcome.copied_files;
         totals.copied_bytes += outcome.copied_bytes;
+        totals.moved_files += outcome.moved_files;
     }
     println!(
-        "\nDone: copied {} files ({}), removed {} files ({}).",
+        "\nDone: copied {} files ({}), sorted {} photos, removed {} files ({}).",
         totals.copied_files,
         plan::fmt_bytes(totals.copied_bytes),
+        totals.moved_files,
         totals.removed_files,
         plan::fmt_bytes(totals.removed_bytes)
     );

@@ -113,6 +113,14 @@ JUNK
   # application bundle (.app): 37007 files, 2.8 GB
   # 2.8 GB of this exists nowhere else outside junk folders
 
+SORT
+  from:  /backups/old/Maine Vacation
+  into:  /canon/pictures
+  canon: /canon
+  # 412 photos/videos, 3.1 GB
+  # 12 (80 MB) already exist under canon and are removed from here; the other 400 are moved into dated folders
+  # labels: maine_vacation (412)
+
 REVIEW
   # 2 copies of a 3.6 GB file remain; the extra copies waste 3.6 GB
   file: /vms/a/WindowsXP.vhd
@@ -122,6 +130,7 @@ REVIEW
 - `DELETE` is proposed when `src` is an exact copy of `keep` (same relative paths, identical content — safe for any file type); when `src` is (almost, ≥ 99%) all photos/music/video and every file's content already exists under `keep`; or when `src` contains only photos/documents and every file is at the same relative path in `keep`.
 - `MERGE` copies the files only `from` has into `into` (a better-placed folder that already holds most of it at the same relative paths), then removes `from`. Existing files are never overwritten: a file with the same name but different content is copied as `name (from <folder>).ext`. Set `delete-source: no` to keep `from`. Only folders of photos, music, video and documents are merged; source-code folders never are.
 - `JUNK` lists regenerable or system folders to remove outright: `.app` bundles, Lightroom previews (`.lrdata`), iPhoto `Previews`/`Thumbnails`/`Data` folders, recycle bins and trash, and macOS metadata folders. Junk takes no part in any comparison, so it is never the surviving copy of anything. Unlike every other entry no copy is kept, so the evidence says how much of it exists nowhere else; delete the block if you want to keep it.
+- `SORT` (only with `--canon`) files the photos of a photo folder into `<canon>/pictures/YYYY/YYYY-MM/YYYY-MM-DD/<label>/`, exactly as `--sort-photos --labels` does, so the folder's name survives as a label. A photo folder is at least 3 files, ≥ 99% photos/video (mostly stills), averaging ≥ 100 KB (so web graphics, album art and music are left alone), and not inside a source project. A photo whose content already exists anywhere under canon is removed rather than filed again (the copy in canon gets the better label or name, if the incoming one has it), junk folders inside are left alone, and the emptied folder is removed. With `--canon`, `SORT` replaces `DELETE`/`MERGE` for photo folders outside canon, because deleting or merging them would lose their names; without `--canon` no `SORT` is proposed.
 - `FAMILY` lists sibling directories that look like versions of one project (same relative paths, mostly identical content, some files differ). Nothing inside a family is ever proposed for deletion or merged. Plain photo/document folders are not protected, since their files are independent.
 - Folders inside a source project (one holding a `Makefile`, `Gemfile`, `.sln`, `package.json`, a `.git` folder …) are never proposed on their own, so a copy of `vendor/gems` elsewhere never lets it be taken out of a project. A whole project that is an exact copy of another can still be removed.
 - `REVIEW` lists the largest duplicates the plan does not handle (disk images, installers, archives …), so nothing is silently skipped. It is informational only.
@@ -158,6 +167,7 @@ Nothing in the file is trusted. Every entry is re-verified against the files on 
 - `DELETE` is carried out only if every file in `src` is in `keep` with identical content at the same relative path; for folders that are (almost) all photos/music/video, anywhere under `keep` is enough. A `keep` that is a symlink, or contains symlinks back into `src`, does not count.
 - `MERGE` needs both folders to be photos/music/video/documents only. Missing files are copied without ever overwriting (a clash is copied as `name (from <folder>).ext`), keeping each file's modification time; every copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`. With `delete-source: no` it is kept.
 - `JUNK` must be a folder the junk rules recognise by name; anything else is refused.
+- `SORT` needs `from` to still be (almost) all photos/video, and `into` to be inside `canon`, outside `from`. It runs the same code as `--sort-photos --labels` (dedupe against everything under canon, never overwriting), then removes housekeeping files and the emptied folder. Anything else left in `from` stays and is reported. `--quarantine` receives the duplicates it removes; `--dry-run` reports how many photos would be filed and how many removed. Moving between drives copies the file, re-checks it, then removes the original.
 - If **any** entry fails verification, or entries conflict (one removes a folder another relies on), nothing is changed and every problem is listed. A typo in the file (`DELTE`, a missing `keep:`, a relative path) is an error, never a silent skip.
 - A plan can be applied again after an interruption: entries whose source is already gone count as done.
 - `--quarantine DIR` moves each removed folder into `DIR/00000_<name>` (same filesystem required) and records where it came from in `DIR/manifest.txt`, so nothing is destroyed until you delete the quarantine yourself.

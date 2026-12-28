@@ -85,6 +85,9 @@ fn is_generic_word(token: &str) -> bool {
             .is_some_and(|extra| extra.iter().any(|w| w == word))
 }
 
+/// Words a label should not end on.
+const DANGLING_WORDS: &[&str] = &["of", "the", "and", "at", "in", "on", "for", "to", "with", "a"];
+
 /// Throwaway names like `ooo`, `bbb` or `fd` are not descriptions.
 fn is_junk_label(label: &str) -> bool {
     let mut chars = label.chars();
@@ -103,7 +106,15 @@ pub fn label_from_dir_name(name: &str) -> Option<String> {
         .filter(|t| !t.is_empty() && !is_number_like(t))
         .collect();
     let first = tokens.iter().position(|t| !is_generic_word(t))?;
-    let last = tokens.iter().rposition(|t| !is_generic_word(t))?;
+    let mut last = tokens.iter().rposition(|t| !is_generic_word(t))?;
+    // "Fourth of July" must not become "fourth_of": keep the month it ends on, or drop the dangling word
+    while last > first && DANGLING_WORDS.contains(&tokens[last]) {
+        if tokens.get(last + 1).is_some_and(|t| MONTHS.contains(t)) {
+            last += 1;
+            break;
+        }
+        last -= 1;
+    }
 
     let mut label = String::new();
     for token in &tokens[first..=last] {
@@ -183,6 +194,13 @@ mod tests {
 
     fn path(p: &str) -> String {
         format!("{SEP}src{SEP}{}", p.replace('/', &SEP.to_string()))
+    }
+
+    #[test]
+    fn a_label_does_not_end_on_a_dangling_word() {
+        assert_eq!(label_from_dir_name("Fourth of July").as_deref(), Some("fourth_of_july"));
+        assert_eq!(label_from_dir_name("Trip to 2006").as_deref(), Some("trip"));
+        assert_eq!(label_from_dir_name("Day at the Beach").as_deref(), Some("day_at_the_beach"));
     }
 
     #[test]

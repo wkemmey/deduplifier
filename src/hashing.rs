@@ -4,7 +4,10 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+
+use crate::{db, utils};
 
 /// Bytes read per call when hashing a file. Larger reads mean fewer system calls (about 8%
 /// faster than 8 KiB reads on a cached file, where SHA-256 itself dominates) and give the OS
@@ -30,6 +33,26 @@ pub fn compute_file_hash(path: &Path) -> Result<String> {
         }
     })?;
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// A file's hash, trusting the database only as far as it is still true: if the recorded size
+/// and mtime match the file as it is now the stored hash is returned, otherwise the file is
+/// re-hashed and the database refreshed. `size` and `mtime` are the file's current values.
+pub fn verified_hash_of(conn: &Connection, path: &Path, size: u64, mtime: i64) -> Result<String> {
+    if let Some(record) = db::get_file(conn, path)? {
+        if record.modified == mtime && record.size as u64 == size {
+            return Ok(record.hash);
+        }
+    }
+    let hash = compute_file_hash(path)?;
+    db::upsert_file(conn, path, &hash, size as i64, mtime)?;
+    Ok(hash)
+}
+
+/// [`verified_hash_of`], reading the file's current size and mtime first.
+pub fn verified_hash(conn: &Connection, path: &Path) -> Result<String> {
+    let size = fs::metadata(path)?.len();
+    verified_hash_of(conn, path, size, utils::mtime(path)?)
 }
 
 /// The hash and total size of a directory, from its immediate children as

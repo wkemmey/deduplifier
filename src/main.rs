@@ -397,7 +397,10 @@ fn main() -> Result<()> {
                 &all_directories,
                 canon,
                 skip_canon,
-                &photos::SortOptions { labels: args.labels },
+                &photos::SortOptions {
+                    labels: args.labels,
+                    ..Default::default()
+                },
             )?;
         }
     }
