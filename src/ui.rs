@@ -166,19 +166,30 @@ pub fn run_plan(
 pub fn run_apply(
     conn: &Connection,
     plan_file: &Path,
-    options: &apply::Options,
+    dry_run: bool,
+    purge: bool,
     no_confirmation: bool,
 ) -> Result<()> {
     let text = std::fs::read_to_string(plan_file)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", plan_file.display()))?;
-    let entries = match apply::parse_plan(&text) {
-        Ok(entries) => entries,
+    let (entries, roots) = match apply::parse_plan_file(&text) {
+        Ok(parsed) => (parsed.entries, parsed.roots),
         Err(errors) => {
             for error in &errors {
                 eprintln!("  {error}");
             }
             anyhow::bail!("{} problem(s) in the plan file; nothing was changed", errors.len());
         }
+    };
+    if !purge && roots.is_empty() {
+        anyhow::bail!(
+            "{} has no ROOT blocks, so removed items have nowhere to be quarantined. Write the plan again, or use --purge to delete instead.",
+            plan_file.display()
+        );
+    }
+    let options = &apply::Options {
+        dry_run,
+        quarantine_roots: (!purge).then_some(roots),
     };
     println!("Read {} entries from {}.", entries.len(), plan_file.display());
     println!("Verifying against the files on disk (this can take a while on large folders)...");
@@ -194,6 +205,9 @@ pub fn run_apply(
             );
         }
     };
+
+    apply::prepare_quarantine(&entries, options)?;
+    let quarantining = options.quarantine_roots.is_some();
 
     let (mut removed_files, mut removed_bytes, mut copied_files, mut copied_bytes, mut done) =
         (0usize, 0u64, 0usize, 0u64, 0usize);
@@ -225,14 +239,20 @@ pub fn run_apply(
     println!(
         "To do: copy {copied_files} files ({}) into merge destinations ({already_in_place} merge files are already there), then {} {removed_files} files ({}).",
         plan::fmt_bytes(copied_bytes),
-        if options.quarantine.is_some() { "quarantine" } else { "delete" },
+        if quarantining { "quarantine" } else { "delete" },
         plan::fmt_bytes(removed_bytes)
     );
+    if quarantining {
+        println!(
+            "Removed items are moved into {} inside the root they are under; nothing is freed until you delete those folders.",
+            file_system::QUARANTINE_DIR
+        );
+    }
     if sort_files > 0 {
         println!(
             "To sort: {sort_files} photos/videos ({}) into dated folders under each SORT entry's into: folder; copies already under canon are {}.",
             plan::fmt_bytes(sort_bytes),
-            if options.quarantine.is_some() { "quarantined" } else { "deleted" }
+            if quarantining { "quarantined" } else { "deleted" }
         );
     }
     if options.dry_run {

@@ -71,6 +71,9 @@ pub fn sort_root_opts(
 
     let files: Vec<PathBuf> = WalkDir::new(root)
         .into_iter()
+        .filter_entry(|e| {
+            !(e.depth() > 0 && e.file_type().is_dir() && e.file_name() == file_system::QUARANTINE_DIR)
+        })
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter(|e| is_media(e.path()))

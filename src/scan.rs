@@ -16,7 +16,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use walkdir::WalkDir;
 
-use crate::{db, hashing, utils};
+use crate::{db, file_system, hashing, utils};
 
 /// New or changed files are written to the database after this many…
 const BATCH_FILES: usize = 500;
@@ -82,6 +82,9 @@ pub fn scan_directory(
     let walker = walker.sort_by(|a, b| {
         use walkdir::DirEntryExt;
         a.ino().cmp(&b.ino())
+    });
+    let walker = walker.into_iter().filter_entry(|e| {
+        !(e.depth() > 0 && e.file_type().is_dir() && e.file_name() == file_system::QUARANTINE_DIR)
     });
     for entry in walker {
         let entry = entry?;
@@ -576,6 +579,38 @@ mod tests {
         scan(&conn, root.path());
 
         assert_ne!(get_dir_hash(&conn, &dir_a), get_dir_hash(&conn, &dir_b));
+    }
+
+    #[test]
+    fn test_scan_ignores_the_quarantine_folder() {
+        let dir = tempdir().unwrap();
+        let conn = open_test_db();
+        fs::create_dir_all(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a/f.txt"), "f").unwrap();
+        let before = scan(&conn, dir.path());
+        let hash_before: String = conn
+            .query_row(
+                "SELECT hash FROM directories WHERE path = ?1",
+                rusqlite::params![dir.path().to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        fs::create_dir_all(dir.path().join(file_system::QUARANTINE_DIR).join("00000_x")).unwrap();
+        fs::write(dir.path().join(file_system::QUARANTINE_DIR).join("00000_x/f.txt"), "f").unwrap();
+        let after = scan(&conn, dir.path());
+
+        let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(before.hashed + before.unchanged, after.hashed + after.unchanged);
+        let hash_after: String = conn
+            .query_row(
+                "SELECT hash FROM directories WHERE path = ?1",
+                rusqlite::params![dir.path().to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hash_before, hash_after);
     }
 
     #[test]

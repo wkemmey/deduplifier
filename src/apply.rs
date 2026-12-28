@@ -11,6 +11,10 @@
 //!   copied across, never overwriting anything (a clash gets a `(from <folder>)` suffix); every
 //!   copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`.
 //! * `JUNK path` — the folder must be one the junk rules recognise by name.
+//! * `SORT from/into/canon` — `from` must still be (almost) all photos/video; they are filed
+//!   under `into` as `--sort-photos --labels` would.
+//! * `ROOT path` — a folder that was scanned. Removed items are moved into `dedup_quarantine`
+//!   inside the innermost root they are under, unless `--purge` deletes them.
 //!
 //! If any entry fails verification nothing is changed. Runs are idempotent: an entry whose
 //! source is already gone counts as done, so an interrupted run can simply be repeated.
@@ -75,10 +79,23 @@ struct Block {
     fields: Vec<(String, String, usize)>,
 }
 
+/// What a plan file asks for, and the folders that were scanned to make it.
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub entries: Vec<Entry>,
+    pub roots: Vec<PathBuf>,
+}
+
+/// Parse a plan file into its entries (see [`parse_plan_file`] for the rules).
+#[cfg(test)]
+pub fn parse_plan(text: &str) -> std::result::Result<Vec<Entry>, Vec<String>> {
+    parse_plan_file(text).map(|parsed| parsed.entries)
+}
+
 /// Parse a plan file. Blocks start with an unindented keyword; indented `key: value` lines
 /// belong to the block above; `#` lines and blank lines are ignored. Anything unrecognised is
 /// an error rather than being skipped: a mistyped `DELTE` must not silently do nothing.
-pub fn parse_plan(text: &str) -> std::result::Result<Vec<Entry>, Vec<String>> {
+pub fn parse_plan_file(text: &str) -> std::result::Result<Parsed, Vec<String>> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -111,10 +128,16 @@ pub fn parse_plan(text: &str) -> std::result::Result<Vec<Entry>, Vec<String>> {
     }
 
     let mut entries = Vec::new();
+    let mut roots = Vec::new();
     for block in &blocks {
         match block.action.as_str() {
             // informational blocks: nothing to do
             "FAMILY" | "REVIEW" => {}
+            "ROOT" => {
+                let path = take_path(block, "path", &mut errors);
+                reject_unknown(block, &["path"], &mut errors);
+                roots.extend(path);
+            }
             "DELETE" => {
                 let src = take_path(block, "src", &mut errors);
                 let keep = take_path(block, "keep", &mut errors);
@@ -164,14 +187,14 @@ pub fn parse_plan(text: &str) -> std::result::Result<Vec<Entry>, Vec<String>> {
                 }
             }
             other => errors.push(format!(
-                "line {}: unknown block type `{other}` (expected DELETE, MERGE, JUNK, SORT, FAMILY or REVIEW)",
+                "line {}: unknown block type `{other}` (expected ROOT, DELETE, MERGE, JUNK, SORT, FAMILY or REVIEW)",
                 block.line
             )),
         }
     }
 
     if errors.is_empty() {
-        Ok(entries)
+        Ok(Parsed { entries, roots })
     } else {
         Err(errors)
     }
@@ -231,8 +254,35 @@ fn reject_unknown(block: &Block, known: &[&str], errors: &mut Vec<String>) {
 pub struct Options {
     /// Verify and report, but change nothing.
     pub dry_run: bool,
-    /// Move removed folders here (same filesystem) instead of deleting them.
-    pub quarantine: Option<PathBuf>,
+    /// `Some(roots)`: removed items are moved into `dedup_quarantine` inside the innermost
+    /// root they are under (so on the same disk) instead of being deleted. `None` deletes.
+    pub quarantine_roots: Option<Vec<PathBuf>>,
+}
+
+impl Options {
+    /// Where something removed from `path` goes: `Ok(None)` when quarantine is off, an error
+    /// when it is on but `path` is not under any of the plan's roots.
+    pub fn quarantine_for(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let Some(roots) = &self.quarantine_roots else {
+            return Ok(None);
+        };
+        roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| depth(root))
+            .map(|root| Some(root.join(file_system::QUARANTINE_DIR)))
+            .with_context(|| format!("{} is not inside any ROOT listed in the plan", path.display()))
+    }
+}
+
+fn check_quarantine(options: &Options, path: &Path, label: &str, errors: &mut Vec<String>) {
+    match options.quarantine_for(path) {
+        Err(e) => errors.push(format!("{label}: {e}")),
+        Ok(Some(q)) if overlaps(path, &q) => {
+            errors.push(format!("{label}: it overlaps the quarantine folder {}", q.display()));
+        }
+        Ok(_) => {}
+    }
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -322,11 +372,7 @@ pub fn validate_shape(entries: &[Entry], options: &Options) -> Vec<String> {
                 errors.push(format!("{label} removes its own keeper"));
             }
         }
-        if let Some(quarantine) = &options.quarantine {
-            if overlaps(path, quarantine) {
-                errors.push(format!("{label}: the quarantine folder overlaps it"));
-            }
-        }
+        check_quarantine(options, path, label, &mut errors);
     }
     for (i, (a, a_label)) in sorted.iter().enumerate() {
         for (b, b_label) in &sorted[i + 1..] {
@@ -339,11 +385,7 @@ pub fn validate_shape(entries: &[Entry], options: &Options) -> Vec<String> {
                 errors.push(format!("{a_label} sorts a folder that {keeper_label} depends on"));
             }
         }
-        if let Some(quarantine) = &options.quarantine {
-            if overlaps(a, quarantine) {
-                errors.push(format!("{a_label}: the quarantine folder overlaps it"));
-            }
-        }
+        check_quarantine(options, a, a_label, &mut errors);
     }
     for entry in entries {
         if let Entry::Sort { from, into, canon, .. } = entry {
@@ -386,7 +428,10 @@ fn file_info(path: &Path, rel: String) -> Result<FileInfo> {
 fn list_files(dir: &Path) -> Result<Vec<FileInfo>> {
     let dir_str = utils::path_to_str(dir)?.trim_end_matches(SEP).to_string();
     let mut files = Vec::new();
-    for entry in WalkDir::new(dir).follow_links(false) {
+    let walker = WalkDir::new(dir).follow_links(false).into_iter().filter_entry(|e| {
+        !(e.depth() > 0 && e.file_type().is_dir() && e.file_name() == file_system::QUARANTINE_DIR)
+    });
+    for entry in walker {
         let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
         if !entry.file_type().is_file() {
             continue;
@@ -729,6 +774,43 @@ pub fn check_all(
     }
 }
 
+/// Make sure every quarantine folder the plan will need exists and can be written, so a
+/// read-only disk is found before anything is moved. With `dry_run` nothing is created; the
+/// root must merely exist.
+pub fn prepare_quarantine(entries: &[Entry], options: &Options) -> Result<()> {
+    let mut needed: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let source = match entry {
+            Entry::Delete { src, .. } => src,
+            Entry::Merge { from, delete_source: true, .. } | Entry::Sort { from, .. } => from,
+            Entry::Junk { path, .. } => path,
+            Entry::Merge { .. } => continue,
+        };
+        if !source.exists() {
+            continue;
+        }
+        if let Some(dir) = options.quarantine_for(source)? {
+            if !needed.contains(&dir) {
+                needed.push(dir);
+            }
+        }
+    }
+    for dir in needed {
+        if options.dry_run {
+            let root = dir.parent().unwrap_or(&dir);
+            if !root.is_dir() {
+                bail!("{} does not exist, so nothing can be quarantined there", root.display());
+            }
+            continue;
+        }
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let probe = dir.join(".write-test");
+        fs::write(&probe, b"").with_context(|| format!("{} is not writable", dir.display()))?;
+        fs::remove_file(&probe)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Doing it
 // ---------------------------------------------------------------------------
@@ -813,16 +895,17 @@ fn sort_entry(
     options: &Options,
     on_event: &mut impl FnMut(&str),
 ) -> Result<photos::SortStats> {
+    let quarantine = options.quarantine_for(from)?;
     let sort_options = photos::SortOptions {
         labels: true,
         dry_run: options.dry_run,
-        quarantine: options.quarantine.clone(),
+        quarantine: quarantine.clone(),
         skip_junk: true,
         label_root: from.parent().map(Path::to_path_buf),
         dedupe_root: Some(canon.to_path_buf()),
     };
     let stats = photos::sort_root_opts(conn, from, into, &sort_options, &mut |_| {})?;
-    let action = match (options.dry_run, options.quarantine.is_some()) {
+    let action = match (options.dry_run, quarantine.is_some()) {
         (true, true) => "would be quarantined",
         (true, false) => "would be removed",
         (false, true) => "quarantined",
@@ -905,9 +988,9 @@ fn remove_tree(
     options: &Options,
     on_event: &mut impl FnMut(&str),
 ) -> Result<()> {
-    match &options.quarantine {
+    match options.quarantine_for(path)? {
         Some(dir) => {
-            let dest = file_system::quarantine(path, dir)?;
+            let dest = file_system::quarantine(path, &dir)?;
             on_event(&format!("Quarantined {} -> {}", path.display(), dest.display()));
         }
         None => {
@@ -1224,20 +1307,77 @@ REVIEW
     }
 
     #[test]
-    fn quarantine_moves_instead_of_deleting_and_records_where_it_came_from() {
+    fn quarantine_moves_into_the_dedup_quarantine_of_the_root_the_item_was_under() {
         let dir = tempdir().unwrap();
         let conn = open_db();
-        write(dir.path(), "a/x/f.txt", "f");
-        write(dir.path(), "b/x/f.txt", "f");
-        let quarantine = dir.path().join("q");
-        let options = Options { quarantine: Some(quarantine.clone()), ..Options::default() };
+        let (disk1, disk2) = (dir.path().join("disk1"), dir.path().join("disk2"));
+        write(&disk1, "a/x/f.txt", "f");
+        write(&disk2, "b/x/f.txt", "f");
+        let options = Options {
+            quarantine_roots: Some(vec![disk1.clone(), disk2.clone()]),
+            ..Options::default()
+        };
 
-        run_entry(&conn, &delete(&dir.path().join("a/x"), &dir.path().join("b/x")), &options, &mut |_| ()).unwrap();
+        run_entry(&conn, &delete(&disk1.join("a/x"), &disk2.join("b/x")), &options, &mut |_| ()).unwrap();
 
-        assert!(!dir.path().join("a/x").exists());
+        // the removed copy goes to its own disk's quarantine, not the keeper's
+        let quarantine = disk1.join(file_system::QUARANTINE_DIR);
+        assert!(!disk1.join("a/x").exists());
         assert!(quarantine.join("00000_x/f.txt").exists());
+        assert!(!disk2.join(file_system::QUARANTINE_DIR).exists());
         let manifest = fs::read_to_string(quarantine.join("manifest.txt")).unwrap();
-        assert!(manifest.contains(&dir.path().join("a/x").display().to_string()), "{manifest}");
+        assert!(manifest.contains(&disk1.join("a/x").display().to_string()), "{manifest}");
+    }
+
+    #[test]
+    fn the_innermost_root_wins_and_items_outside_every_root_are_refused() {
+        let options = Options {
+            quarantine_roots: Some(vec!["/m/storage".into(), "/m/storage/backups".into()]),
+            ..Options::default()
+        };
+        assert_eq!(
+            options.quarantine_for(Path::new("/m/storage/backups/x")).unwrap(),
+            Some(PathBuf::from("/m/storage/backups").join(file_system::QUARANTINE_DIR))
+        );
+        assert_eq!(
+            options.quarantine_for(Path::new("/m/storage/other/x")).unwrap(),
+            Some(PathBuf::from("/m/storage").join(file_system::QUARANTINE_DIR))
+        );
+        assert!(options.quarantine_for(Path::new("/elsewhere/x")).is_err());
+        assert_eq!(Options::default().quarantine_for(Path::new("/elsewhere/x")).unwrap(), None);
+
+        // validation reports it up front, and a root itself may not be removed
+        let outside = delete(Path::new("/elsewhere/x"), Path::new("/m/storage/k"));
+        assert!(!validate_shape(&[outside], &options).is_empty());
+        let whole_root = delete(Path::new("/m/storage"), Path::new("/m/other"));
+        assert!(!validate_shape(&[whole_root], &options).is_empty());
+    }
+
+    #[test]
+    fn roots_are_read_from_the_plan_and_dry_run_creates_no_quarantine_folder() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("disk");
+        write(&root, "a/f.txt", "f");
+        write(&root, "b/f.txt", "f");
+        let text = format!(
+            "ROOT\n  path: {}\n\nDELETE\n  src:  {}\n  keep: {}\n",
+            root.display(),
+            root.join("a").display(),
+            root.join("b").display()
+        );
+        let parsed = parse_plan_file(&text).unwrap();
+        assert_eq!(parsed.roots, vec![root.clone()]);
+        assert_eq!(parsed.entries.len(), 1);
+
+        let options = Options {
+            dry_run: true,
+            quarantine_roots: Some(parsed.roots),
+        };
+        prepare_quarantine(&parsed.entries, &options).unwrap();
+        assert!(!root.join(file_system::QUARANTINE_DIR).exists());
+        let real = Options { dry_run: false, ..options };
+        prepare_quarantine(&parsed.entries, &real).unwrap();
+        assert!(root.join(file_system::QUARANTINE_DIR).is_dir());
     }
 
     #[test]
@@ -1508,8 +1648,11 @@ REVIEW
         assert!(from.join("IMG_1.jpg").exists() && from.join("IMG_3.jpg").exists());
         assert!(!canon.join("pictures/albums_catalog.txt").exists());
 
-        let q = dir.path().join("quarantine");
-        let options = Options { quarantine: Some(q.clone()), ..Options::default() };
+        let q = dir.path().join(file_system::QUARANTINE_DIR);
+        let options = Options {
+            quarantine_roots: Some(vec![dir.path().to_path_buf()]),
+            ..Options::default()
+        };
         run_entry(&conn, &entry, &options, &mut |_| ()).unwrap();
         assert!(!from.join("IMG_3.jpg").exists());
         assert!(tree(&q).iter().any(|p| p.ends_with("IMG_3.jpg")), "{:?}", tree(&q));
@@ -1563,10 +1706,15 @@ REVIEW
         let text = plan::render(&plan::build_plan(rows, &roots, Some(&canon)), &roots);
         assert!(text.contains("\nSORT\n"), "{text}");
 
-        let entries = parse_plan(&text).unwrap();
-        let checked = check_all(&conn, &entries, &Options::default()).unwrap();
+        // the way the program applies it: roots come from the plan, removals are quarantined
+        let parsed = parse_plan_file(&text).unwrap();
+        assert_eq!(parsed.roots, vec![root.to_path_buf()]);
+        let options = Options { quarantine_roots: Some(parsed.roots), ..Options::default() };
+        let entries = parsed.entries;
+        let checked = check_all(&conn, &entries, &options).unwrap();
         assert_eq!(checked.len(), entries.len());
-        apply_all(&conn, &entries, &Options::default()).unwrap();
+        prepare_quarantine(&entries, &options).unwrap();
+        apply_all(&conn, &entries, &options).unwrap();
 
         let filed = tree(&root.join("canon/pictures"));
         assert_eq!(filed.iter().filter(|p| p.contains("altofer_wedding/IMG_")).count(), 4, "{filed:?}");

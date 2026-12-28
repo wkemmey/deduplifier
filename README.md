@@ -42,7 +42,7 @@ deduplifier [OPTIONS] <DIRECTORIES>...
 
 ### Arguments
 
-- `<DIRECTORIES>...`: One or more directories to scan (required)
+- `<DIRECTORIES>...`: One or more directories to scan (required). Relative paths are made absolute. A directory may not be inside another one in the list (they would count the same files twice) and may not be inside `--canon`; `--canon` itself may be inside a scanned directory, e.g. scan a whole disk and make one folder on it canon.
 
 ### Options
 
@@ -158,8 +158,8 @@ After you have reviewed (and edited) a plan file, `--apply NAME` carries out `NA
 
 ```bash
 deduplifier --apply cleanup --dry-run                      # verify everything, change nothing
-deduplifier --apply cleanup --quarantine /mnt/storage/q    # move instead of delete
-deduplifier --apply cleanup                                # asks you to type 'apply'
+deduplifier --apply cleanup                                # asks you to type 'apply'; removals are quarantined
+deduplifier --apply cleanup --purge                        # delete outright instead of quarantining
 ```
 
 Nothing in the file is trusted. Every entry is re-verified against the files on disk as they are right now (the database is only a cache of hashes; a file whose size or mtime no longer matches is re-hashed):
@@ -167,10 +167,10 @@ Nothing in the file is trusted. Every entry is re-verified against the files on 
 - `DELETE` is carried out only if every file in `src` is in `keep` with identical content at the same relative path; for folders that are (almost) all photos/music/video, anywhere under `keep` is enough. A `keep` that is a symlink, or contains symlinks back into `src`, does not count.
 - `MERGE` needs both folders to be photos/music/video/documents only. Missing files are copied without ever overwriting (a clash is copied as `name (from <folder>).ext`), keeping each file's modification time; every copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`. With `delete-source: no` it is kept.
 - `JUNK` must be a folder the junk rules recognise by name; anything else is refused.
-- `SORT` needs `from` to still be (almost) all photos/video, and `into` to be inside `canon`, outside `from`. It runs the same code as `--sort-photos --labels` (dedupe against everything under canon, never overwriting), then removes housekeeping files and the emptied folder. Anything else left in `from` stays and is reported. `--quarantine` receives the duplicates it removes; `--dry-run` reports how many photos would be filed and how many removed. Moving between drives copies the file, re-checks it, then removes the original.
+- `SORT` needs `from` to still be (almost) all photos/video, and `into` to be inside `canon`, outside `from`. It runs the same code as `--sort-photos --labels` (dedupe against everything under canon, never overwriting), then removes housekeeping files and the emptied folder. Anything else left in `from` stays and is reported. Duplicates it removes are quarantined like everything else; `--dry-run` reports how many photos would be filed and how many removed. Moving between drives copies the file, re-checks it, then removes the original.
 - If **any** entry fails verification, or entries conflict (one removes a folder another relies on), nothing is changed and every problem is listed. A typo in the file (`DELTE`, a missing `keep:`, a relative path) is an error, never a silent skip.
 - A plan can be applied again after an interruption: entries whose source is already gone count as done.
-- `--quarantine DIR` moves each removed folder into `DIR/00000_<name>` (same filesystem required) and records where it came from in `DIR/manifest.txt`, so nothing is destroyed until you delete the quarantine yourself.
+- Unless you pass `--purge`, nothing is deleted: every removed folder, and every duplicate photo a `SORT` removes, is moved into a `dedup_quarantine` folder directly inside the scanned root it was under (the plan lists the roots in `ROOT` blocks; with nested roots the innermost wins). That keeps each move on one disk, so it is a fast rename even when the plan spans several disks. Items are numbered `00000_<name>`, and `dedup_quarantine/manifest.txt` records where each came from. Scans, plans and `--sort-photos` ignore these folders, so a quarantined copy is never mistaken for a surviving one. Disk space is not freed until you delete them yourself. An entry that is not under any `ROOT` is refused, and `--dry-run` checks each quarantine location up front.
 - Directory hashes in the database are refreshed by the next scan.
 
 ## How It Works

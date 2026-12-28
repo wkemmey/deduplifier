@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::path::Path;
 
 use crate::classify::{self, FileClass, JunkKind};
 use crate::labels;
@@ -918,6 +919,10 @@ fn keep_rank(canon: Option<&str>, path: &str) -> (bool, usize, String) {
 /// Nothing under `canon` is ever proposed for deletion.
 pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> Plan {
     let canon = canon.map(|c| c.trim_end_matches(SEP));
+    let rows: Vec<FileRow> = rows
+        .into_iter()
+        .filter(|r| !crate::file_system::in_quarantine(Path::new(&r.path)))
+        .collect();
     // Junk takes no part in comparisons: it can never be the surviving copy of anything.
     let (rows, mut junk) = split_junk(rows, roots);
     let index = Index::new(rows, roots);
@@ -1271,12 +1276,10 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     let _ = writeln!(out, "#           Unlike the others, no other copy is kept; the evidence says how much exists nowhere else.");
     let _ = writeln!(out, "#   SORT    the photos in from: are filed into dated folders under into: (like --sort-photos --labels),");
     let _ = writeln!(out, "#           keeping a folder name worth keeping as a label; copies already under canon are removed from here.");
+    let _ = writeln!(out, "#   ROOT    a folder that was scanned. Everything --apply removes is moved into dedup_quarantine inside the");
+    let _ = writeln!(out, "#           ROOT it was under (same disk, so never a slow copy); --purge deletes instead. Don't edit these.");
     let _ = writeln!(out, "#   REVIEW  duplicates this plan does not handle; informational only.");
     let _ = writeln!(out, "#");
-    let _ = writeln!(out, "# Scanned roots:");
-    for root in roots {
-        let _ = writeln!(out, "#   {root}");
-    }
     let _ = writeln!(
         out,
         "# Summary: {} DELETE, {} MERGE, {} JUNK and {} SORT entries reclaiming {}; {} FAMILY groups protected.",
@@ -1315,6 +1318,12 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
             plan.junk.len(),
             fmt_bytes(unique)
         );
+    }
+
+    let _ = writeln!(out, "\n# ===================== ROOT =====================");
+    for root in roots {
+        let _ = writeln!(out, "\nROOT");
+        let _ = writeln!(out, "  path: {}", root.trim_end_matches(SEP));
     }
 
     let _ = writeln!(out, "\n# ===================== DELETE =====================");
@@ -2293,6 +2302,22 @@ mod tests {
         assert_eq!(name("cleanup.plan"), "cleanup.plan");
         assert_eq!(name("backups/2026.cleanup"), "backups/2026.cleanup.plan");
         assert!(plan_file_name("").is_err());
+    }
+
+    #[test]
+    fn quarantined_files_never_count_as_copies() {
+        let plan = build_plan(
+            rows(&[
+                ("a/x/1.txt", "h1", 10),
+                ("a/x/2.txt", "h2", 10),
+                // the only other copy is sitting in quarantine
+                ("a/dedup_quarantine/00000_x/1.txt", "h1", 10),
+                ("a/dedup_quarantine/00000_x/2.txt", "h2", 10),
+            ]),
+            &root(),
+            None,
+        );
+        assert!(plan.deletes.is_empty() && plan.merges.is_empty(), "{:?}", plan.deletes);
     }
 
     #[test]

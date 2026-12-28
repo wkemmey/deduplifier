@@ -119,10 +119,20 @@ pub fn delete_empty_subdirs(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Name of the folder, directly inside each scanned root, that receives everything the
+/// program removes. Scans and plans ignore it, so quarantined copies are never mistaken for
+/// the surviving copy of anything.
+pub const QUARANTINE_DIR: &str = "dedup_quarantine";
+
+/// Whether `path` is the quarantine folder or inside one.
+pub fn in_quarantine(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == QUARANTINE_DIR)
+}
+
 /// Move `path` (a file or a folder) into the quarantine folder `dir` under a numbered name
 /// (`00000_<name>`) and note where it came from in `dir/manifest.txt`. Nothing is destroyed:
-/// restoring is moving it back. A folder must be on the same filesystem as `dir`; a file is
-/// copied across if it is not.
+/// restoring is moving it back. A folder must be on the same filesystem as `dir` (which is
+/// why each root has its own quarantine folder); a file is copied across if it is not.
 pub fn quarantine(path: &Path, dir: &Path) -> Result<PathBuf> {
     use std::io::Write;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;

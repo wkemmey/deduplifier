@@ -157,12 +157,15 @@ Directory hashes in the database are refreshed by the next scan.")]
 With --apply, verify every entry and report what would happen, but change nothing.")]
     dry_run: bool,
 
-    /// with --apply: move removed folders into DIR instead of deleting them
-    #[arg(long, value_name = "DIR", long_help = "\
-With --apply, move each removed folder into DIR (as 00000_<name>, 00001_<name>, …) instead \
-of deleting it, and record where each came from in DIR/manifest.txt. DIR must be on the \
-same filesystem as the folders it receives; delete it yourself once you are happy.")]
-    quarantine: Option<PathBuf>,
+    /// with --apply: delete removed items outright instead of quarantining them
+    #[arg(long, long_help = "\
+By default --apply moves everything it removes into a folder named dedup_quarantine \
+inside the scanned root the item was under (each root is on its own disk or folder, so the \
+move is a fast rename), numbered 00000_<name>, 00001_<name>, … with where each came from \
+recorded in dedup_quarantine/manifest.txt. Scans and plans ignore those folders. Delete \
+them yourself once you are happy. With --purge, items are deleted immediately instead \
+and no space is held back.")]
+    purge: bool,
     // ── Common options ────────────────────────────────────────────────────────
     /// database file path
     #[arg(long, default_value = "deduplifier.db", long_help = "\
@@ -216,6 +219,52 @@ last scan, duplicate detection may miss matches or flag false positives, and \
     skip_canon: bool,
 }
 
+/// An absolute, lexically normalised version of `path` (symlinks are not resolved, so the
+/// paths stored in the database stay as the user wrote them).
+fn absolute(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Scanning a folder and one of its subfolders separately only makes the same files count
+/// twice, so nested directories are refused. The exception is `--canon`, which may live
+/// inside a scanned directory (scan the whole disk, treat one folder as the keeper); a
+/// directory inside canon, though, is already covered by it.
+fn check_not_nested(directories: &[PathBuf], canon: Option<&Path>) -> std::result::Result<(), String> {
+    for (i, a) in directories.iter().enumerate() {
+        for b in &directories[i + 1..] {
+            if a != b && (a.starts_with(b) || b.starts_with(a)) {
+                let (outer, inner) = if a.starts_with(b) { (b, a) } else { (a, b) };
+                return Err(format!(
+                    "{} is inside {}; give only the outer folder (scanning both counts the same files twice).",
+                    inner.display(),
+                    outer.display()
+                ));
+            }
+        }
+        if let Some(canon) = canon {
+            if a != canon && a.starts_with(canon) {
+                return Err(format!(
+                    "{} is inside --canon {}, which is already covered; remove it from the list.",
+                    a.display(),
+                    canon.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the ordered list of directories to scan: canon first (if provided and not already
 /// present), then the rest. Canon is first so its hashes are in the DB before we scan others.
 pub fn build_scan_list<'a>(
@@ -262,8 +311,8 @@ fn main() -> Result<()> {
         );
         std::process::exit(1);
     }
-    if (args.dry_run || args.quarantine.is_some()) && args.apply.is_none() {
-        eprintln!("Error: --dry-run and --quarantine only apply to --apply.");
+    if (args.dry_run || args.purge) && args.apply.is_none() {
+        eprintln!("Error: --dry-run and --purge only apply to --apply.");
         std::process::exit(1);
     }
     if let Some(out) = args.plan.as_deref().filter(|p| p.exists()) {
@@ -284,20 +333,20 @@ fn main() -> Result<()> {
 
     // Applying a plan verifies against the files themselves, so it needs no scan first.
     if let Some(plan_file) = args.apply.as_deref() {
-        let options = apply::Options {
-            dry_run: args.dry_run,
-            quarantine: args.quarantine.clone(),
-        };
-        return ui::run_apply(&conn, plan_file, &options, args.no_confirmation);
+        return ui::run_apply(&conn, plan_file, args.dry_run, args.purge, args.no_confirmation);
     }
 
-    let all_directories: Vec<&Path> = build_scan_list(&args.directories, args.canon.as_ref())
-        .into_iter()
-        .map(|p| p.as_path())
-        .collect();
+    let directories: Vec<PathBuf> = args.directories.iter().map(|d| absolute(d)).collect();
+    let canon = args.canon.as_ref().map(|c| absolute(c));
+    let scan_list = build_scan_list(&directories, canon.as_ref());
+    if let Err(message) = check_not_nested(&directories, canon.as_deref()) {
+        eprintln!("Error: {message}");
+        std::process::exit(1);
+    }
+    let all_directories: Vec<&Path> = scan_list.into_iter().map(|p| p.as_path()).collect();
 
     let skip_canon: Option<&Path> = if args.skip_canon {
-        args.canon.as_deref().unwrap_or_else(|| {
+        canon.as_deref().unwrap_or_else(|| {
             eprintln!("Error: --skip-canon requires --canon.");
             std::process::exit(1);
         })
@@ -337,7 +386,7 @@ fn main() -> Result<()> {
             );
             std::process::exit(1);
         }
-        let canon = args.canon.as_deref().unwrap_or_else(|| {
+        let canon = canon.as_deref().unwrap_or_else(|| {
             eprintln!("Error: --merge requires --canon to specify the merge target.");
             std::process::exit(1);
         });
@@ -351,7 +400,7 @@ fn main() -> Result<()> {
             );
             std::process::exit(1);
         }
-        let canon = args.canon.as_deref().unwrap_or_else(|| {
+        let canon = canon.as_deref().unwrap_or_else(|| {
             eprintln!("Error: --sort-photos requires --canon to specify where date-based directories will be created.");
             std::process::exit(1);
         });
@@ -364,7 +413,7 @@ fn main() -> Result<()> {
             ui::run_dup_dirs(
                 &conn,
                 args.delete,
-                args.canon.as_deref(),
+                canon.as_deref(),
                 args.no_confirmation,
                 &all_directories,
             )?;
@@ -375,7 +424,7 @@ fn main() -> Result<()> {
         }
         Op::Plan { out } => {
             ui::show_section("Building consolidation plan");
-            ui::run_plan(&conn, &all_directories, args.canon.as_deref(), out)?;
+            ui::run_plan(&conn, &all_directories, canon.as_deref(), out)?;
         }
         Op::Similarity(threshold) => {
             ui::show_similarity_section(threshold);
@@ -422,6 +471,27 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn nested_directories_are_refused_but_canon_may_sit_inside_one() {
+        assert!(check_not_nested(&[p("/a"), p("/b")], None).is_ok());
+        assert!(check_not_nested(&[p("/a"), p("/a")], None).is_ok());
+        assert!(check_not_nested(&[p("/a"), p("/a/b")], None).is_err());
+        assert!(check_not_nested(&[p("/a/b"), p("/a")], None).is_err());
+        // sibling with a shared name prefix is not nested
+        assert!(check_not_nested(&[p("/a"), p("/ab")], None).is_ok());
+        // canon inside a scanned disk is the intended use; a directory inside canon is not
+        assert!(check_not_nested(&[p("/disk")], Some(&p("/disk/canon"))).is_ok());
+        assert!(check_not_nested(&[p("/disk/canon")], Some(&p("/disk/canon"))).is_ok());
+        assert!(check_not_nested(&[p("/canon/sub")], Some(&p("/canon"))).is_err());
+    }
+
+    #[test]
+    fn paths_are_made_absolute_and_tidied() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(absolute(Path::new("x/./y/../z")), cwd.join("x/z"));
+        assert_eq!(absolute(&cwd), cwd);
     }
 
     #[test]
