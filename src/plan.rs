@@ -64,8 +64,8 @@ pub const SORT_PHOTO_FRACTION: f64 = 0.99;
 const MIN_SORT_MEAN_BYTES: u64 = 100_000;
 /// How many labels are named in a SORT block's evidence.
 const MAX_SORT_LABELS: usize = 3;
-/// Where, under canon, sorted photos go: `<canon>/pictures/YYYY/YYYY-MM/YYYY-MM-DD/[label/]`.
-const PICTURES_DIR: &str = "pictures";
+/// Where, under canon, sorted photos go: `<canon>/photos/YYYY/YYYY-MM/YYYY-MM-DD/[label/]`.
+const PHOTOS_DIR: &str = "photos";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -130,7 +130,7 @@ pub struct Merge {
 #[derive(Debug, Clone)]
 pub struct Sort {
     pub from: String,
-    /// The root of the dated tree: `<canon>/pictures`.
+    /// The root of the dated tree: `<canon>/photos`.
     pub into: String,
     pub canon: String,
     pub files: usize,
@@ -698,8 +698,8 @@ fn is_photo_folder(files: &[File]) -> bool {
 }
 
 /// The dated photo tree under `canon`.
-fn pictures_root(canon: &str) -> String {
-    format!("{canon}{SEP}{PICTURES_DIR}")
+fn photos_root(canon: &str) -> String {
+    format!("{canon}{SEP}{PHOTOS_DIR}")
 }
 
 fn sort_candidate(index: &Index, dir: &str, files: &[File], canon: &str) -> Candidate {
@@ -984,7 +984,7 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
             sorted.insert(&cand.dir);
             sorts.push(Sort {
                 from: cand.dir.clone(),
-                into: pictures_root(canon),
+                into: photos_root(canon),
                 canon: canon.to_string(),
                 files: cand.files,
                 bytes: cand.bytes,
@@ -1799,7 +1799,7 @@ mod tests {
             let content: Vec<&&FileRow> = from_files.iter().filter(|r| is_content(r)).collect();
             let already = content.iter().filter(|r| canon_hashes.contains(r.hash.as_str())).count();
             assert_eq!(already, s.already_in_canon, "wrong already-in-canon count for {}", s.from);
-            assert_eq!(s.into, format!("{}{SEP}pictures", s.canon));
+            assert_eq!(s.into, format!("{}{SEP}photos", s.canon));
             assert!(!overlaps(&s.from, &s.canon), "{} must be outside canon", s.from);
             for a in &removed {
                 assert!(!overlaps(&s.from, a), "sort of {} overlaps removed {a}", s.from);
@@ -1852,7 +1852,7 @@ mod tests {
     }
 
     #[test]
-    fn with_a_canon_photo_folders_are_sorted_into_canon_pictures_not_deleted() {
+    fn with_a_canon_photo_folders_are_sorted_into_canon_photos_not_deleted() {
         let data = photo_rows(&[
             ("a/Maine Vacation/IMG_1.jpg", "h1"),
             ("a/Maine Vacation/IMG_2.jpg", "h2"),
@@ -1863,7 +1863,7 @@ mod tests {
             ("b/trip/IMG_2.jpg", "h2"),
             ("b/trip/IMG_3.jpg", "h3"),
             ("b/readme.bin", "r2"),
-            ("canon/pictures/2010/2010-07/2010-07-14/IMG_1.jpg", "h1"),
+            ("canon/photos/2010/2010-07/2010-07-14/IMG_1.jpg", "h1"),
             ("canon/notes.txt", "n"),
         ]);
 
@@ -1874,7 +1874,7 @@ mod tests {
         froms.sort();
         assert_eq!(froms, vec![p("a/Maine Vacation"), p("b/trip")]);
         let maine = plan.sorts.iter().find(|s| s.from.ends_with("Maine Vacation")).unwrap();
-        assert_eq!(maine.into, p("canon/pictures"));
+        assert_eq!(maine.into, p("canon/photos"));
         assert_eq!(maine.canon, p("canon"));
         assert_eq!((maine.files, maine.already_in_canon), (3, 1));
         assert_eq!(maine.labels, vec![("maine_vacation".to_string(), 3)]);
@@ -1984,7 +1984,7 @@ mod tests {
         assert!(plan.junk[0].path.starts_with(&plan.sorts[0].from));
         let text = render(&plan, &root());
         assert!(text.contains("\nSORT\n  from:  "), "{text}");
-        assert!(text.contains(&format!("  into:  {}", p("canon/pictures"))));
+        assert!(text.contains(&format!("  into:  {}", p("canon/photos"))));
         assert!(text.contains(&format!("  canon: {}", p("canon"))));
         assert_plan_is_safe(&data, &plan);
     }

@@ -136,7 +136,13 @@ Do you want me to implement fixes 1 and 2 first? I'd add a test that checks the 
 
 
 
-add --skip-scan, apply recommended scan fixes, implement --apply, add merge/similarity somehow, add *.plan to .gitignore (assume *.db is there), are we quarantining?
+Right, with one correction: it only happens for MERGE, not SORT.
+
+MERGE: every file that exists only in from is copied into into, and then the whole from folder is quarantined. On the same disk, those files exist twice until you empty dedup_quarantine. Across disks, the copy lands on the destination disk and the original stays in the source disk's quarantine.
+SORT: photos are moved, not copied. On one disk that is a rename. Across disks the copy is deleted from the source once it checks out, so the extra space is only momentary. The duplicates it removes were already duplicates, so quarantining them adds nothing.
+Space freed: nothing is freed until you empty dedup_quarantine. After that, a MERGE frees the space of the files that were already in into, which is the point of merging.
+Disk nearly full: a MERGE into a disk with little free space can run out of room partway through. The failed copy leaves the source untouched, and you can re-run the plan after freeing some space. I could add a check at dry-run time that totals the unique files to be copied per destination disk and compares that with the free space there. Tell me if you want it.
+Same-disk MERGE: I could make it move the unique files with a rename instead of copying them and then quarantining the source. That would avoid the extra copy and make big merges much faster. The cost is that from would be partly emptied, and the plan would have to prove the move is safe before touching it. I haven't built that, so say if you want it.
 
 
 

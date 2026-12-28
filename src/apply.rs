@@ -1523,7 +1523,7 @@ REVIEW
     fn sort_entry_for(from: &Path, canon: &Path) -> Entry {
         Entry::Sort {
             from: from.to_path_buf(),
-            into: canon.join("pictures"),
+            into: canon.join("photos"),
             canon: canon.to_path_buf(),
             line: 1,
         }
@@ -1557,7 +1557,7 @@ REVIEW
         write(root, "old/Maine Vacation/IMG_3.jpg", "three");
         write(root, "old/Maine Vacation/Thumbs.db", "t");
         // IMG_3 is already filed in canon
-        write(root, "canon/pictures/2010/2010-07/2010-07-14/IMG_3.jpg", "three");
+        write(root, "canon/photos/2010/2010-07/2010-07-14/IMG_3.jpg", "three");
         crate::scan::scan_directory(conn, root, |_, _, _| ()).unwrap();
         (from, canon)
     }
@@ -1567,19 +1567,19 @@ REVIEW
         let text = format!(
             "SORT\n  from:  {}\n  into:  {}\n  canon: {}\n  # 3 photos\n",
             abs("/a/trip"),
-            abs("/c/pictures"),
+            abs("/c/photos"),
             abs("/c")
         );
         assert_eq!(
             parse_plan(&text).unwrap(),
             vec![Entry::Sort {
                 from: abs("/a/trip").into(),
-                into: abs("/c/pictures").into(),
+                into: abs("/c/photos").into(),
                 canon: abs("/c").into(),
                 line: 1
             }]
         );
-        let missing = format!("SORT\n  from: {}\n  into: {}\n", abs("/a/trip"), abs("/c/pictures"));
+        let missing = format!("SORT\n  from: {}\n  into: {}\n", abs("/a/trip"), abs("/c/photos"));
         assert!(parse_plan(&missing).is_err());
     }
 
@@ -1620,7 +1620,7 @@ REVIEW
 
         assert_eq!((outcome.moved_files, outcome.removed_files), (2, 1));
         assert!(!from.exists(), "an emptied folder, even with a Thumbs.db, is removed");
-        let filed: Vec<String> = tree(&canon.join("pictures"))
+        let filed: Vec<String> = tree(&canon.join("photos"))
             .into_iter()
             .filter(|p| p != crate::photos::CATALOG_FILE)
             .collect();
@@ -1646,7 +1646,7 @@ REVIEW
         let outcome = run_entry(&conn, &entry, &dry, &mut |_| ()).unwrap();
         assert_eq!((outcome.moved_files, outcome.removed_files), (2, 1));
         assert!(from.join("IMG_1.jpg").exists() && from.join("IMG_3.jpg").exists());
-        assert!(!canon.join("pictures/albums_catalog.txt").exists());
+        assert!(!canon.join("photos/albums_catalog.txt").exists());
 
         let q = dir.path().join(file_system::QUARANTINE_DIR);
         let options = Options {
@@ -1716,7 +1716,7 @@ REVIEW
         prepare_quarantine(&entries, &options).unwrap();
         apply_all(&conn, &entries, &options).unwrap();
 
-        let filed = tree(&root.join("canon/pictures"));
+        let filed = tree(&root.join("canon/photos"));
         assert_eq!(filed.iter().filter(|p| p.contains("altofer_wedding/IMG_")).count(), 4, "{filed:?}");
         assert!(!root.join("old/Altofer Wedding").exists());
         assert!(root.join("old/readme.bin").exists());
