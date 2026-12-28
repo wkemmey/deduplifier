@@ -231,6 +231,11 @@ impl PathSet {
         self.0.insert(path.to_string());
     }
 
+    /// True if `path` itself is in the set.
+    fn contains(&self, path: &str) -> bool {
+        self.0.contains(path)
+    }
+
     /// True if `path` or any of its ancestors is in the set.
     fn has_ancestor_or_self(&self, path: &str) -> bool {
         let mut p = path;
@@ -600,17 +605,31 @@ fn find_candidates(
     let mut accepted = PathSet::default();
     let mut candidates = Vec::new();
 
+    let eligible = |dir: &str| {
+        !protected.has_ancestor_or_self(dir)
+            && !canon.is_some_and(|c| overlaps(c, dir))
+            && !dir.contains(['\n', '\r'])
+            // A project root may still be removed as a whole (an exact copy of another
+            // project); folders inside one never are.
+            && !parent(dir).is_some_and(|p| projects.has_ancestor_or_self(p))
+    };
+
+    // With a canon, folders of photos are sorted into the dated tree. A folder that merely
+    // holds such folders must not be merged or covered as a whole, or the photos in it would
+    // never be filed (and an album's name would no longer become a label).
+    let mut photo_dirs = PathSet::default();
+    if canon.is_some() {
+        for dir in index.dirs.iter().filter(|d| eligible(d)) {
+            let range = index.range(dir);
+            if !range.is_empty() && is_photo_folder(&index.files[range]) {
+                photo_dirs.insert(dir);
+            }
+        }
+    }
+
     // `dirs` is sorted, so ancestors always come before descendants.
     for dir in &index.dirs {
-        if accepted.has_ancestor_or_self(dir) || protected.has_ancestor_or_self(dir) {
-            continue;
-        }
-        if canon.is_some_and(|c| overlaps(c, dir)) || dir.contains(['\n', '\r']) {
-            continue;
-        }
-        // A project root may still be removed as a whole (an exact copy of another project);
-        // folders inside one never are.
-        if parent(dir).is_some_and(|p| projects.has_ancestor_or_self(p)) {
+        if accepted.has_ancestor_or_self(dir) || !eligible(dir) {
             continue;
         }
         let range = index.range(dir);
@@ -624,16 +643,19 @@ fn find_candidates(
         // being deleted or merged: that keeps their folder names as labels, which a plain
         // delete would lose.
         if let Some(canon) = canon {
-            if is_photo_folder(files) {
+            if photo_dirs.contains(dir) {
                 accepted.insert(dir);
                 candidates.push(sort_candidate(index, dir, files, canon));
                 continue;
             }
         }
+        let holds_photo_folders = photo_dirs.has_descendant(dir);
         let found = {
             let exact = find_exact_copies(index, dir, range.clone());
             if !exact.is_empty() {
                 Some((exact, Action::Delete(DeleteKind::ExactCopy)))
+            } else if holds_photo_folders {
+                None
             } else if classify::is_mostly_media(paths_of(files)) {
                 // Every file's content, including any unrecognised ones, must be under the
                 // keeper (find_covering_dirs checks all of them).
@@ -947,6 +969,24 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
     }
 
     let mut candidates = find_candidates(&index, &protected, &projects, canon);
+    // If `into` could simply be deleted because `from` already holds all of it, merging
+    // `from` into `into` would only copy files for no reason: drop that merge.
+    let deletable: HashMap<&str, &Vec<String>> = candidates
+        .iter()
+        .filter(|c| matches!(c.action, Action::Delete(_)))
+        .map(|c| (c.dir.as_str(), &c.keepers))
+        .collect();
+    let pointless: HashSet<String> = candidates
+        .iter()
+        .filter(|c| matches!(c.action, Action::Merge { .. }))
+        .filter(|c| {
+            c.keepers
+                .iter()
+                .any(|into| deletable.get(into.as_str()).is_some_and(|keepers| keepers.contains(&c.dir)))
+        })
+        .map(|c| c.dir.clone())
+        .collect();
+    candidates.retain(|c| !(matches!(c.action, Action::Merge { .. }) && pointless.contains(&c.dir)));
     // Biggest first; among equals, the copy that is least worth keeping goes first.
     candidates.sort_by(|a, b| {
         b.bytes
@@ -1593,10 +1633,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognised_file_whose_content_is_not_covered_blocks_the_delete() {
+    fn an_unrecognised_file_whose_content_is_not_covered_is_merged_not_deleted() {
         let plan = build_plan(big_photo_folder_fixture(false), &root(), None);
+        // neither folder covers the other, so nothing is deleted outright; one is merged into
+        // the other, which copies the one file it lacks
         assert!(plan.deletes.is_empty());
-        assert!(plan.merges.is_empty());
+        assert_eq!(plan.merges.len(), 1, "{:?}", plan.merges.len());
+        assert_eq!(plan.merges[0].adds.len(), 1);
     }
 
     #[test]
@@ -2162,7 +2205,7 @@ mod tests {
         items.push((format!("zdump/2005a/f6.{ext}"), "h6-edited".to_string(), 10));
         items.push((format!("zdump/2005a/only.{ext}"), "h-only".to_string(), 10));
         // keeps the zdump folder itself from being a candidate
-        items.push(("zdump/setup.bin".to_string(), "hb".to_string(), 10));
+        items.push(("zdump/setup.dll".to_string(), "hb".to_string(), 10));
         let borrowed: Vec<(&str, &str, u64)> = items
             .iter()
             .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))
@@ -2195,6 +2238,73 @@ mod tests {
     }
 
     #[test]
+    fn folders_of_unrecognised_file_types_are_merged_like_any_other_independent_files() {
+        // an iTunes library: artwork-cache files of a type nobody recognises
+        let plan = build_plan(merge_fixture("itc"), &root(), None);
+        assert_eq!(plan.merges.len(), 1, "{:?}", plan.merges.len());
+        assert_eq!(plan.merges[0].from, p("zdump/2005a"));
+        assert_eq!(plan.merges[0].into, p("keep/2005a"));
+        assert_eq!(plan.merges[0].adds.len(), 2);
+    }
+
+    #[test]
+    fn similar_folders_that_are_not_bags_are_left_as_a_protected_family() {
+        // the same shape of data, but the folders are installer packages
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        for i in 1..=6 {
+            items.push((format!("keep/App.pkg/f{i}.itc"), format!("h{i}"), 10));
+        }
+        for i in 1..=5 {
+            items.push((format!("zdump/App.pkg/f{i}.itc"), format!("h{i}"), 10));
+        }
+        items.push(("zdump/App.pkg/only.itc".to_string(), "h-only".to_string(), 10));
+        items.push(("zdump/setup.dll".to_string(), "hb".to_string(), 10));
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
+        let plan = build_plan(rows(&borrowed), &root(), None);
+        assert!(plan.merges.is_empty() && plan.deletes.is_empty(), "{:?}", plan.merges.len());
+    }
+
+    #[test]
+    fn a_folder_of_albums_is_not_merged_away_when_the_albums_can_be_sorted() {
+        let data = photo_rows(&[
+            ("a/albums/Maine/IMG_1.jpg", "m1"),
+            ("a/albums/Maine/IMG_2.jpg", "m2"),
+            ("a/albums/Maine/IMG_3.jpg", "m3"),
+            ("a/albums/Beach/IMG_4.jpg", "b4"),
+            ("a/albums/Beach/IMG_5.jpg", "b5"),
+            ("a/albums/Beach/IMG_6.jpg", "b6"),
+            ("keep/albums/Maine/IMG_1.jpg", "m1"),
+            ("keep/albums/Maine/IMG_2.jpg", "m2"),
+            ("keep/albums/Maine/IMG_3.jpg", "m3"),
+            ("keep/albums/Maine/IMG_9.jpg", "m9"),
+            ("keep/albums/Beach/IMG_4.jpg", "b4"),
+            ("keep/albums/Beach/IMG_5.jpg", "b5"),
+            ("keep/albums/Beach/IMG_6.jpg", "b6"),
+            // not all photos, so neither folder of albums is itself a photo folder
+            ("a/albums/readme.txt", "r"),
+            ("keep/albums/readme.txt", "r"),
+            ("canon/notes.txt", "n"),
+        ]);
+
+        let with_canon = build_plan(data.clone(), &root(), Some(&p("canon")));
+        assert!(with_canon.merges.is_empty() && with_canon.deletes.is_empty(), "{:?}", with_canon.deletes);
+        let mut froms: Vec<&str> = with_canon.sorts.iter().map(|s| s.from.as_str()).collect();
+        froms.sort();
+        assert_eq!(
+            froms,
+            vec![p("a/albums/Beach"), p("a/albums/Maine"), p("keep/albums/Beach"), p("keep/albums/Maine")]
+        );
+        assert_plan_is_safe(&data, &with_canon);
+
+        // without a canon nothing is sorted: the better-placed folder takes the other's extra photo
+        let without = build_plan(data.clone(), &root(), None);
+        assert!(without.sorts.is_empty());
+        assert_eq!(without.merges.len(), 1);
+        assert_eq!(without.merges[0].from, p("keep"));
+        assert_eq!(without.merges[0].into, p("a"));
+    }
+
+    #[test]
     fn source_code_folders_are_never_merged() {
         let plan = build_plan(merge_fixture("rs"), &root(), None);
         assert!(plan.merges.is_empty());
@@ -2209,7 +2319,7 @@ mod tests {
             items.push((format!("zold/taxes/d{i}.xls"), format!("h{i}"), 10));
         }
         items.push(("keep/taxes/more.doc".to_string(), "hm".to_string(), 10));
-        items.push(("zold/readme.bin".to_string(), "hb".to_string(), 10));
+        items.push(("zold/readme.dll".to_string(), "hb".to_string(), 10));
         let borrowed: Vec<(&str, &str, u64)> = items
             .iter()
             .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))
@@ -2228,7 +2338,7 @@ mod tests {
             items.push((format!("deep/er/canon/pics/f{i}.jpg"), format!("h{i}"), 10));
         }
         items.push(("a/pics/new.jpg".to_string(), "hn".to_string(), 10));
-        items.push(("a/other.bin".to_string(), "hb".to_string(), 10));
+        items.push(("a/other.dll".to_string(), "hb".to_string(), 10));
         let borrowed: Vec<(&str, &str, u64)> = items
             .iter()
             .map(|(a, b, c)| (a.as_str(), b.as_str(), *c))

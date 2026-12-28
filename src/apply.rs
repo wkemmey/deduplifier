@@ -7,7 +7,8 @@
 //! * `DELETE src/keep` — every file in `src` must be in `keep` with identical content, at the
 //!   same relative path; for folders that are (almost) all photos/music/video, anywhere under
 //!   `keep` is enough.
-//! * `MERGE from/into` — both must be folders of photos/documents. Files only `from` has are
+//! * `MERGE from/into` — both must be folders of independent files (no project, program or
+//!   bundle). Files only `from` has are
 //!   copied across, never overwriting anything (a clash gets a `(from <folder>)` suffix); every
 //!   copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`.
 //! * `JUNK path` — the folder must be one the junk rules recognise by name.
@@ -657,9 +658,10 @@ fn check_merge(
     let from_files = list_files(from)?;
     let into_files = list_files(into)?;
     for (dir, files) in [(from, &from_files), (into, &into_files)] {
-        if !classify::is_bag(files.iter().map(|f| f.rel.as_str())) {
+        let dir_in_bundle = utils::path_to_str(dir).is_ok_and(classify::in_bundle);
+        if dir_in_bundle || !classify::is_bag(files.iter().map(|f| f.rel.as_str())) {
             bail!(
-                "{} is not a folder of only photos/music/video/documents; merging is limited to those",
+                "{} holds source code, a program, a bundle or a project, not just independent files; merging is limited to folders of independent files",
                 dir.display()
             );
         }

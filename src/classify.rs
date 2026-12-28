@@ -73,6 +73,9 @@ const SOURCE_EXTENSIONS: &[&str] = &[
     "rb", "py", "js", "ts", "java", "c", "cpp", "cc", "h", "hpp", "cs", "vb", "php", "pl", "sh",
     "sql", "html", "htm", "css", "xml", "erb", "asp", "aspx", "ascx", "sln", "csproj", "vbproj",
     "yml", "yaml", "json", "class", "jar", "pdb", "gem", "rs", "go", "lua",
+    // older Windows/Mac development tools
+    "pas", "dfm", "dpr", "frm", "bas", "cls", "vbp", "vbg", "ctl", "asm", "swift", "kt", "scala",
+    "groovy", "bat", "cmd", "ps1", "rc", "resx", "cshtml",
 ];
 
 const OPAQUE_EXTENSIONS: &[&str] = &[
@@ -238,24 +241,55 @@ pub fn is_mostly_media<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
     media > 0 && media as f64 >= MEDIA_FRACTION * total as f64
 }
 
-/// True if every file is media or a document (housekeeping files ignored) and there is at
-/// least one. Adding files to such a folder can't break the files already in it.
-pub fn is_bag<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    all_in(paths, |c| matches!(c, FileClass::Media | FileClass::Document))
+/// Folder-name endings of macOS bundles and project packages: each is one thing whose parts
+/// belong together (an installer, an iMovie project, a framework), even though it is a folder.
+const BUNDLE_SUFFIXES: &[&str] = &[
+    ".pkg", ".mpkg", ".rcproject", ".bundle", ".framework", ".plugin", ".kext", ".prefpane",
+    ".wdgt", ".xcodeproj", ".xcworkspace",
+];
+
+/// True if `path` is inside (or is) a bundle folder.
+pub fn in_bundle(path: &str) -> bool {
+    Path::new(path).components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            BUNDLE_SUFFIXES.iter().any(|s| name.ends_with(s))
+        })
+    })
 }
 
-fn all_in<'a>(paths: impl IntoIterator<Item = &'a str>, ok: impl Fn(FileClass) -> bool) -> bool {
-    let mut any = false;
+/// Source files may make up at most this share of a bag (a stray script or `.xml` in a
+/// music library does not make it a project).
+const MAX_BAG_SOURCE_FRACTION: f64 = 0.05;
+
+/// Files that only work next to the other files of the program they belong to.
+const PROGRAM_EXTENSIONS: &[&str] = &["dll", "ocx", "sys", "so", "dylib"];
+
+/// True if the folder's files are independent of each other, so adding files to it, or
+/// taking some away once they are safe elsewhere, can't break the rest: it has at least one
+/// file (housekeeping files ignored), no project marker (`Makefile`, `.sln`, a `.git`
+/// folder …), nothing inside a bundle (`.pkg`, `.rcproject` …), no program components
+/// (`.dll` …) and next to no source code. Media, documents, archives and files of
+/// unrecognised types (an iTunes library's artwork cache, say) all count.
+pub fn is_bag<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let (mut total, mut source) = (0usize, 0usize);
     for path in paths {
         if is_neutral(path) {
             continue;
         }
-        if !ok(classify(path)) {
+        if is_project_marker(path)
+            || in_bundle(path)
+            || Path::new(path).components().any(|c| c.as_os_str() == ".git")
+            || extension_lower(path).is_some_and(|e| PROGRAM_EXTENSIONS.contains(&e.as_str()))
+        {
             return false;
         }
-        any = true;
+        total += 1;
+        if classify(path) == FileClass::Source {
+            source += 1;
+        }
     }
-    any
+    total > 0 && source as f64 <= MAX_BAG_SOURCE_FRACTION * total as f64
 }
 
 #[cfg(test)]
@@ -287,14 +321,34 @@ mod tests {
         assert!(is_mostly_media(files.iter().map(String::as_str)));
         files.extend((0..10).map(|i| format!("/a/mystery{i}")));
         assert!(!is_mostly_media(files.iter().map(String::as_str)));
-        // such a folder is still not a "bag": nothing may be merged into or out of it
-        assert!(!is_bag(files.iter().map(String::as_str)));
+        // such a folder is no longer "mostly media", but its files are still independent
+        assert!(is_bag(files.iter().map(String::as_str)));
     }
 
     #[test]
-    fn any_source_or_unknown_file_makes_a_folder_not_a_bag() {
+    fn a_bag_is_any_folder_of_independent_files() {
+        // an iTunes library: artwork cache files of a type nobody recognises
+        assert!(is_bag(["/a/1.mp3", "/a/x.itc2", "/a/y.itc", "/a/iTunes Library.itl", "/a/readme"]));
+        assert!(is_bag(["/a/setup.exe", "/a/disk.iso", "/a/notes.doc"]));
+        // a stray script among many files does not make a project
+        let mut files: Vec<String> = (0..40).map(|i| format!("/a/f{i}.itc")).collect();
+        files.push("/a/one.js".to_string());
+        assert!(is_bag(files.iter().map(String::as_str)));
+    }
+
+    #[test]
+    fn source_projects_and_programs_are_not_bags() {
         assert!(!is_bag(["/a/1.jpg", "/a/main.rs"]));
         assert!(!is_bag(["/a/1.jpg", "/a/Makefile"]));
+        assert!(!is_bag(["/a/app.exe", "/a/lib.dll", "/a/data.bin"]));
+        assert!(!is_bag(["/a/.git/config", "/a/notes.txt"]));
+        assert!(!is_bag(["/a/Form1.frm", "/a/Module1.bas", "/a/readme.txt"]));
+        assert!(!is_bag(["/a/Thumbs.db"]));
+        // installers and project packages are folders that belong together
+        assert!(!is_bag(["/a/Setup.pkg/Contents/Archive.pax.gz", "/a/Setup.pkg/Contents/Info.plist"]));
+        assert!(!is_bag(["/a/Movies/Trip.rcproject/Project", "/a/Movies/notes.txt"]));
+        assert!(in_bundle("/dl/Setup.mpkg/Contents/x"));
+        assert!(!in_bundle("/dl/Setup/Contents/x.jpg"));
     }
 
     #[test]

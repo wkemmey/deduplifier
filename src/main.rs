@@ -119,10 +119,11 @@ deleted or merged, without changing anything. Each \
 DELETE block names the directory to remove (src) and the directory that still holds \
 all of its content (keep): src is an exact copy of keep (same relative paths, \
 identical content), or contains only photos/music/video whose content already \
-exists under keep, or contains only photos/documents all at the same relative paths \
+exists under keep, or contains only independent files all at the same relative paths \
 in keep. A MERGE block copies the files only 'from' has into a better-placed 'into' \
 folder (never overwriting; clashes get a '(from <folder>)' suffix) and then removes \
-'from'; only photo/music/video/document folders are merged, never source code. \
+'from'; only folders of independent files are merged (media, documents, archives, \
+unrecognised types), never projects, programs or bundles. \
 FAMILY blocks list sibling directories that look like versions of one project; \
 nothing inside a family is deleted or merged, and folders inside a source project \
 (one with a Makefile, Gemfile, .sln, .git …) are never proposed on their own. JUNK \
