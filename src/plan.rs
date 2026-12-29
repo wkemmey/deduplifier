@@ -887,6 +887,17 @@ fn find_merge(
             continue;
         }
 
+        // What is added must suit where it goes: a spreadsheet or a folder of scripts does not
+        // belong in a tree of photos. (Where `into` is a mixture, anything may be added.)
+        if !plain.is_empty() || !clashing.is_empty() {
+            let into_files = &index.files[index.range(into)];
+            if let Some(kind) = classify::dominant_class(paths_of(into_files)) {
+                if plain.iter().chain(clashing.iter()).any(|f| classify::classify(&f.path) != kind) {
+                    continue;
+                }
+            }
+        }
+
         if plain.is_empty() && clashing.is_empty() && already_present == 0 {
             return Some((
                 vec![into.to_string()],
@@ -1309,7 +1320,7 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     );
     let _ = writeln!(out, "#");
     let _ = writeln!(out, "#   DELETE  src: is removed; keep: must still hold all of its content.");
-    let _ = writeln!(out, "#   MERGE   files only in from: are copied into into: (never overwriting), then from: is removed.");
+    let _ = writeln!(out, "#   MERGE   files only in from: are moved (same disk) or copied into into: (never overwriting), then from: is removed.");
     let _ = writeln!(out, "#           Set delete-source: no to keep from: after the copy.");
     let _ = writeln!(out, "#   FAMILY  dirs that look like versions of one thing; nothing inside is touched.");
     let _ = writeln!(out, "#   JUNK    path: is regenerable or system clutter (apps, previews, recycle bins); removed outright.");
@@ -1689,6 +1700,30 @@ mod tests {
         assert_eq!(plan.families.len(), 1);
         assert_eq!(plan.families[0].members.len(), 3);
         assert_eq!(deleted(&plan), vec![p("backup/proj01")]);
+    }
+
+    #[test]
+    fn sibling_profiles_with_even_a_few_scripts_are_all_protected_alike() {
+        // saved-game profiles: data files plus a few scripts. However few scripts a profile
+        // has, it is one thing, so none of the profiles is merged into another.
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        for (n, scripts) in [(1, 1), (2, 1), (3, 3), (4, 1)] {
+            for f in 0..30 {
+                items.push((format!("games/Profile{n}/d{f}.sav"), format!("same{f}"), 10));
+            }
+            for s in 0..scripts {
+                items.push((format!("games/Profile{n}/s{s}.lua"), format!("lua{s}"), 10));
+            }
+            // each profile differs from the others in one file
+            items.push((format!("games/Profile{n}/own.sav"), format!("own{n}"), 10));
+        }
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
+
+        let plan = build_plan(rows(&borrowed), &root(), None);
+
+        assert_eq!(plan.families.len(), 1);
+        assert_eq!(plan.families[0].members.len(), 4);
+        assert!(plan.merges.is_empty() && plan.deletes.is_empty());
     }
 
     #[test]
@@ -2302,6 +2337,31 @@ mod tests {
         assert_eq!(without.merges.len(), 1);
         assert_eq!(without.merges[0].from, p("keep"));
         assert_eq!(without.merges[0].into, p("a"));
+    }
+
+    #[test]
+    fn a_merge_does_not_drop_unrelated_files_into_a_tree_of_photos() {
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        for i in 0..60 {
+            items.push((format!("keep/pics/Scans/IMG_{i}.jpg"), format!("h{i}"), 10));
+            items.push((format!("zdump/Kemmey/Scans/IMG_{i}.jpg"), format!("h{i}"), 10));
+        }
+        // things that happen to sit in the same folder: scripts and a spreadsheet
+        items.push(("zdump/Kemmey/ruby/a.rb".to_string(), "ra".to_string(), 10));
+        items.push(("zdump/Kemmey/ruby/b.rb".to_string(), "rb".to_string(), 10));
+        items.push(("zdump/Kemmey/Refi.xls".to_string(), "x".to_string(), 10));
+        items.push(("zdump/setup.dll".to_string(), "d".to_string(), 10));
+        let borrowed: Vec<(&str, &str, u64)> = items.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
+        let data = rows(&borrowed);
+
+        let plan = build_plan(data.clone(), &root(), None);
+
+        // not merged as a whole (that would put ruby/ and the .xls inside keep/pics) ...
+        assert!(plan.merges.is_empty(), "{:?}", plan.merges.iter().map(|m| &m.from).collect::<Vec<_>>());
+        // ... the scans, which are what matches, are handled on their own
+        assert_eq!(deleted(&plan), vec![p("zdump/Kemmey/Scans")]);
+        assert_eq!(plan.deletes[0].keep, p("keep/pics/Scans"));
+        assert_plan_is_safe(&data, &plan);
     }
 
     #[test]

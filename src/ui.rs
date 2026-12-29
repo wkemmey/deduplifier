@@ -237,7 +237,7 @@ pub fn run_apply(
     }
     println!("All entries verified. {done} already done.");
     println!(
-        "To do: copy {copied_files} files ({}) into merge destinations ({already_in_place} merge files are already there), then {} {removed_files} files ({}).",
+        "To do: bring {copied_files} files ({}) into merge destinations (moved when on the same disk, copied otherwise; {already_in_place} merge files are already there), then {} {removed_files} files ({}).",
         plan::fmt_bytes(copied_bytes),
         if quarantining { "quarantine" } else { "delete" },
         plan::fmt_bytes(removed_bytes)
@@ -299,9 +299,8 @@ pub fn run_apply(
         totals.moved_files += outcome.moved_files;
     }
     println!(
-        "\nDone: copied {} files ({}), sorted {} photos, removed {} files ({}).",
+        "\nDone: copied {} files, moved {} files into place, removed {} files ({}).",
         totals.copied_files,
-        plan::fmt_bytes(totals.copied_bytes),
         totals.moved_files,
         totals.removed_files,
         plan::fmt_bytes(totals.removed_bytes)

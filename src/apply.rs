@@ -8,9 +8,10 @@
 //!   same relative path; for folders that are (almost) all photos/music/video, anywhere under
 //!   `keep` is enough.
 //! * `MERGE from/into` — both must be folders of independent files (no project, program or
-//!   bundle). Files only `from` has are
-//!   copied across, never overwriting anything (a clash gets a `(from <folder>)` suffix); every
-//!   copy is re-hashed; `from` is removed only after all of its content is confirmed in `into`.
+//!   bundle). Files only `from` has are moved into `into` (a rename, on the same disk) or
+//!   copied across (otherwise, or with `delete-source: no`), never overwriting anything (a
+//!   clash gets a `(from <folder>)` suffix); every copy is re-hashed; `from` is removed only
+//!   after all of its content is confirmed in `into`.
 //! * `JUNK path` — the folder must be one the junk rules recognise by name.
 //! * `SORT from/into/canon` — `from` must still be (almost) all photos/video; they are filed
 //!   under `into` as `--sort-photos --labels` would.
@@ -866,10 +867,21 @@ pub fn run_entry(
                 outcome.removed_bytes = bytes;
             }
             if !options.dry_run {
+                let mut moved = 0usize;
                 for copy in &copies {
-                    copy_verified(conn, copy)?;
-                    on_event(&format!("Copied {} -> {}", copy.src.display(), copy.dest.display()));
+                    // `from` is going away, so what only it has can be moved: on one disk that
+                    // is a rename, which keeps every date and needs no extra space. Across
+                    // disks, or if `from` is to stay, it is copied.
+                    if delete_source && move_into_place(conn, copy)? {
+                        moved += 1;
+                        on_event(&format!("Moved {} -> {}", copy.src.display(), copy.dest.display()));
+                    } else {
+                        copy_verified(conn, copy)?;
+                        on_event(&format!("Copied {} -> {}", copy.src.display(), copy.dest.display()));
+                    }
                 }
+                outcome.moved_files += moved;
+                outcome.copied_files = copies.len() - moved;
                 if delete_source {
                     confirm_covered(conn, from, into)?;
                     remove_tree(conn, from, options, on_event)?;
@@ -944,6 +956,27 @@ fn sort_entry(
         on_event(&format!("{left} other files remain in {} (not photos or videos, or in junk folders)", from.display()));
     }
     Ok(stats)
+}
+
+/// Rename `copy.src` to `copy.dest` (never replacing anything), so the file keeps its dates.
+/// `Ok(false)` means it could not be renamed (typically because the two are on different
+/// disks) and nothing was changed; the caller then copies instead.
+fn move_into_place(conn: &Connection, copy: &Copy) -> Result<bool> {
+    if fs::symlink_metadata(&copy.dest).is_ok() {
+        bail!("{} already exists; not replacing it", copy.dest.display());
+    }
+    if fs::metadata(&copy.src).map(|m| m.len()).ok() != Some(copy.size) {
+        bail!("{} changed since it was verified", copy.src.display());
+    }
+    if let Some(parent) = copy.dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    if fs::rename(&copy.src, &copy.dest).is_err() {
+        return Ok(false);
+    }
+    db::move_file(conn, &copy.src, &copy.dest)?;
+    Ok(true)
 }
 
 /// Copy without overwriting, re-hash the copy, and record it in the database.
@@ -1410,31 +1443,87 @@ REVIEW
     }
 
     #[test]
-    fn merge_copies_what_is_missing_never_overwrites_and_removes_the_source() {
+    fn merge_moves_what_is_missing_never_overwrites_and_quarantines_the_rest() {
         let dir = tempdir().unwrap();
         let conn = open_db();
         let (from, into) = merge_fixture(dir.path());
         let mtime = fs::metadata(from.join("only.jpg")).unwrap().modified().unwrap();
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(from.join("only.jpg")).unwrap());
+        let options = Options {
+            quarantine_roots: Some(vec![dir.path().to_path_buf()]),
+            ..Options::default()
+        };
 
-        let outcome = run_entry(&conn, &merge(&from, &into, true), &Options::default(), &mut |_| ()).unwrap();
+        let outcome = run_entry(&conn, &merge(&from, &into, true), &options, &mut |_| ()).unwrap();
 
-        assert_eq!(outcome.copied_files, 2);
+        // on one disk the files are renamed into place, not copied
+        assert_eq!((outcome.moved_files, outcome.copied_files), (2, 0));
         assert_eq!(fs::read_to_string(into.join("f6.jpg")).unwrap(), "original six");
         assert_eq!(fs::read_to_string(into.join("f6 (from from).jpg")).unwrap(), "edited six");
         assert_eq!(fs::read_to_string(into.join("only.jpg")).unwrap(), "only in from");
         assert_eq!(fs::metadata(into.join("only.jpg")).unwrap().modified().unwrap(), mtime);
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(into.join("only.jpg")).unwrap()),
+            inode,
+            "the very same file, so its creation date is kept too"
+        );
         assert!(!from.exists());
+        // only what `into` already had is left to quarantine
+        let quarantined = tree(&dir.path().join(file_system::QUARANTINE_DIR));
+        assert!(quarantined.iter().any(|p| p.ends_with("f1.jpg")), "{quarantined:?}");
+        assert!(!quarantined.iter().any(|p| p.ends_with("only.jpg")), "{quarantined:?}");
         assert!(db::get_file(&conn, &into.join("only.jpg")).unwrap().is_some());
+        assert!(db::get_file(&conn, &from.join("only.jpg")).unwrap().is_none());
+
+        // running it again finds nothing to do
+        let again = run_entry(&conn, &merge(&from, &into, true), &options, &mut |_| ()).unwrap();
+        assert!(again.already_done);
     }
 
     #[test]
-    fn merge_with_delete_source_no_keeps_the_source() {
+    #[cfg(target_os = "linux")]
+    fn merge_across_disks_copies_and_checks_the_copy() {
+        // /dev/shm is a different filesystem from the temp dir on most Linux systems
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let other = tempfile::tempdir_in(shm).unwrap();
+        let conn = open_db();
+        for i in 1..=5 {
+            write(dir.path(), &format!("from/f{i}.jpg"), &format!("photo{i}"));
+            write(other.path(), &format!("into/f{i}.jpg"), &format!("photo{i}"));
+        }
+        write(dir.path(), "from/only.jpg", "only in from");
+        let mtime = fs::metadata(dir.path().join("from/only.jpg")).unwrap().modified().unwrap();
+
+        let outcome = run_entry(
+            &conn,
+            &merge(&dir.path().join("from"), &other.path().join("into"), true),
+            &Options::default(),
+            &mut |_| (),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.moved_files + outcome.copied_files, 1);
+        let landed = other.path().join("into/only.jpg");
+        assert_eq!(fs::read_to_string(&landed).unwrap(), "only in from");
+        assert_eq!(fs::metadata(&landed).unwrap().modified().unwrap(), mtime);
+        assert!(!dir.path().join("from").exists());
+    }
+
+    #[test]
+    fn merge_with_delete_source_no_copies_and_keeps_the_source() {
         let dir = tempdir().unwrap();
         let conn = open_db();
         let (from, into) = merge_fixture(dir.path());
 
-        run_entry(&conn, &merge(&from, &into, false), &Options::default(), &mut |_| ()).unwrap();
+        let outcome = run_entry(&conn, &merge(&from, &into, false), &Options::default(), &mut |_| ()).unwrap();
 
+        assert_eq!((outcome.moved_files, outcome.copied_files), (0, 2));
         assert!(from.join("only.jpg").exists());
         assert!(into.join("only.jpg").exists());
     }

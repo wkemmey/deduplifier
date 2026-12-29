@@ -258,9 +258,51 @@ pub fn in_bundle(path: &str) -> bool {
     })
 }
 
-/// Source files may make up at most this share of a bag (a stray script or `.xml` in a
-/// music library does not make it a project).
-const MAX_BAG_SOURCE_FRACTION: f64 = 0.05;
+/// Almost all of a folder must be one kind of file for it to have a dominant kind.
+const DOMINANT_FRACTION: f64 = 0.95;
+
+/// The one kind of file (media or documents) that almost all of a folder consists of, if any.
+/// Housekeeping files are ignored.
+pub fn dominant_class<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<FileClass> {
+    let (mut media, mut documents, mut total) = (0usize, 0usize, 0usize);
+    for path in paths {
+        if is_neutral(path) {
+            continue;
+        }
+        total += 1;
+        match classify(path) {
+            FileClass::Media => media += 1,
+            FileClass::Document => documents += 1,
+            _ => {}
+        }
+    }
+    let enough = |n: usize| total > 0 && n as f64 >= DOMINANT_FRACTION * total as f64;
+    if enough(media) {
+        Some(FileClass::Media)
+    } else if enough(documents) {
+        Some(FileClass::Document)
+    } else {
+        None
+    }
+}
+
+/// Formats that count as source by extension but turn up as plain data everywhere (an iTunes
+/// library's `.xml`, a settings `.json`), so they do not make a folder a project. Real
+/// projects are caught by their marker files.
+const DATA_FORMAT_EXTENSIONS: &[&str] = &["xml", "json", "yml", "yaml"];
+
+/// Folders full of web code that are really media content (an iTunes LP): their contents
+/// are ignored when deciding whether a folder is a project.
+const DATA_BUNDLE_SUFFIXES: &[&str] = &[".itlp"];
+
+fn in_data_bundle(path: &str) -> bool {
+    Path::new(path).components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            DATA_BUNDLE_SUFFIXES.iter().any(|s| name.ends_with(s))
+        })
+    })
+}
 
 /// Files that only work next to the other files of the program they belong to.
 const PROGRAM_EXTENSIONS: &[&str] = &["dll", "ocx", "sys", "so", "dylib"];
@@ -269,10 +311,11 @@ const PROGRAM_EXTENSIONS: &[&str] = &["dll", "ocx", "sys", "so", "dylib"];
 /// taking some away once they are safe elsewhere, can't break the rest: it has at least one
 /// file (housekeeping files ignored), no project marker (`Makefile`, `.sln`, a `.git`
 /// folder …), nothing inside a bundle (`.pkg`, `.rcproject` …), no program components
-/// (`.dll` …) and next to no source code. Media, documents, archives and files of
-/// unrecognised types (an iTunes library's artwork cache, say) all count.
+/// (`.dll` …) and no source code (a single script is enough to make a folder one thing).
+/// Media, documents, archives and files of unrecognised types (an iTunes library's artwork
+/// cache, say) all count.
 pub fn is_bag<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    let (mut total, mut source) = (0usize, 0usize);
+    let mut total = 0usize;
     for path in paths {
         if is_neutral(path) {
             continue;
@@ -284,12 +327,16 @@ pub fn is_bag<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
         {
             return false;
         }
-        total += 1;
-        if classify(path) == FileClass::Source {
-            source += 1;
+        if in_data_bundle(path) {
+            continue;
         }
+        let data_format = extension_lower(path).is_some_and(|e| DATA_FORMAT_EXTENSIONS.contains(&e.as_str()));
+        if classify(path) == FileClass::Source && !data_format {
+            return false;
+        }
+        total += 1;
     }
-    total > 0 && source as f64 <= MAX_BAG_SOURCE_FRACTION * total as f64
+    total > 0
 }
 
 #[cfg(test)]
@@ -330,15 +377,22 @@ mod tests {
         // an iTunes library: artwork cache files of a type nobody recognises
         assert!(is_bag(["/a/1.mp3", "/a/x.itc2", "/a/y.itc", "/a/iTunes Library.itl", "/a/readme"]));
         assert!(is_bag(["/a/setup.exe", "/a/disk.iso", "/a/notes.doc"]));
-        // a stray script among many files does not make a project
-        let mut files: Vec<String> = (0..40).map(|i| format!("/a/f{i}.itc")).collect();
-        files.push("/a/one.js".to_string());
-        assert!(is_bag(files.iter().map(String::as_str)));
+        // an iTunes library's data formats and its iTunes LP packages are not source code
+        assert!(is_bag(["/a/iTunes Music Library.xml", "/a/x.itc", "/a/settings.json"]));
+        assert!(is_bag([
+            "/a/Album.itlp/src/main.js",
+            "/a/Album.itlp/css/style.css",
+            "/a/song.m4a",
+        ]));
     }
 
     #[test]
     fn source_projects_and_programs_are_not_bags() {
         assert!(!is_bag(["/a/1.jpg", "/a/main.rs"]));
+        // a single script is enough: the folder is then one thing (a game profile, a project)
+        let mut files: Vec<String> = (0..60).map(|i| format!("/a/d{i}.sav")).collect();
+        files.push("/a/profile.lua".to_string());
+        assert!(!is_bag(files.iter().map(String::as_str)));
         assert!(!is_bag(["/a/1.jpg", "/a/Makefile"]));
         assert!(!is_bag(["/a/app.exe", "/a/lib.dll", "/a/data.bin"]));
         assert!(!is_bag(["/a/.git/config", "/a/notes.txt"]));
@@ -349,6 +403,17 @@ mod tests {
         assert!(!is_bag(["/a/Movies/Trip.rcproject/Project", "/a/Movies/notes.txt"]));
         assert!(in_bundle("/dl/Setup.mpkg/Contents/x"));
         assert!(!in_bundle("/dl/Setup/Contents/x.jpg"));
+    }
+
+    #[test]
+    fn a_dominant_kind_needs_almost_every_file() {
+        assert_eq!(dominant_class(["/a/1.jpg", "/a/2.jpg", "/a/Thumbs.db"]), Some(FileClass::Media));
+        assert_eq!(dominant_class(["/a/1.doc", "/a/2.xls"]), Some(FileClass::Document));
+        let mut mixed: Vec<String> = (0..10).map(|i| format!("/a/{i}.jpg")).collect();
+        mixed.push("/a/notes.doc".to_string());
+        assert_eq!(dominant_class(mixed.iter().map(String::as_str)), None);
+        assert_eq!(dominant_class(["/a/x.itc2", "/a/y.itc"]), None);
+        assert_eq!(dominant_class(["/a/Thumbs.db"]), None);
     }
 
     #[test]
