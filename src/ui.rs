@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::{apply, db, duplicates, file_system, merge, photos, plan, scan, similar, utils};
+use crate::{apply, db, duplicates, file_system, photos, plan, scan, similar, utils};
 
 // ---------------------------------------------------------------------------
 // Scan progress
@@ -161,6 +161,49 @@ pub fn run_plan(
     Ok(())
 }
 
+/// Suggest where each folder outside canon belongs and write the suggestions as a plan.
+pub fn run_plan_move(
+    conn: &Connection,
+    directories: &[&Path],
+    canon: &Path,
+    out: &Path,
+) -> Result<()> {
+    if out.exists() {
+        anyhow::bail!(
+            "{} already exists; remove it or choose another name (plans are never overwritten)",
+            out.display()
+        );
+    }
+    let roots: Vec<String> = directories
+        .iter()
+        .map(|d| utils::path_to_str(d).map(str::to_string))
+        .collect::<Result<_>>()?;
+    let canon = utils::path_to_str(canon)?;
+    let rows = db::all_files(conn)?
+        .into_iter()
+        .map(|r| plan::FileRow {
+            path: r.path,
+            hash: r.hash,
+            size: r.size as u64,
+        })
+        .collect();
+
+    println!("Analysing (this can take a minute on large databases)...");
+    let result = plan::route::build_move_plan(rows, &roots, canon);
+    std::fs::write(out, plan::route::render(&result, &roots, canon))?;
+
+    println!(
+        "Wrote {}: {} MERGE suggestions ({}), {} UNPLACED folders ({}).",
+        out.display(),
+        result.moves.len(),
+        plan::fmt_bytes(result.moves.iter().map(|m| m.bytes).sum()),
+        result.unplaced.len(),
+        plan::fmt_bytes(result.unplaced.iter().map(|u| u.bytes).sum()),
+    );
+    println!("Nothing was changed. Review the file; unlisted items are left alone.");
+    Ok(())
+}
+
 /// Carry out a reviewed plan file. Everything is verified against the disk first; nothing
 /// changes if any entry fails. Unless `no_confirmation`, you must type `apply` to proceed.
 pub fn run_apply(
@@ -212,6 +255,8 @@ pub fn run_apply(
     let (mut removed_files, mut removed_bytes, mut copied_files, mut copied_bytes, mut done) =
         (0usize, 0u64, 0usize, 0u64, 0usize);
     let (mut sort_files, mut sort_bytes) = (0usize, 0u64);
+    let (mut whole_files, mut whole_bytes) = (0usize, 0u64);
+    let mut conflict_wins = (0usize, 0usize);
     let mut already_in_place = 0usize;
     for result in &checked {
         match result {
@@ -224,14 +269,20 @@ pub fn run_apply(
                 removed_files += files;
                 removed_bytes += bytes;
             }
-            apply::Checked::Merge { copies, files, bytes, delete_source, already_present } => {
+            apply::Checked::Merge { copies, files, bytes, delete_source, already_present, conflicts } => {
                 copied_files += copies.len();
                 copied_bytes += copies.iter().map(|c| c.size).sum::<u64>();
                 already_in_place += already_present;
+                conflict_wins.0 += conflicts.iter().filter(|c| c.from_wins).count();
+                conflict_wins.1 += conflicts.iter().filter(|c| !c.from_wins).count();
                 if *delete_source {
                     removed_files += files;
                     removed_bytes += bytes;
                 }
+            }
+            apply::Checked::Move { files, bytes } => {
+                whole_files += files;
+                whole_bytes += bytes;
             }
         }
     }
@@ -242,6 +293,18 @@ pub fn run_apply(
         if quarantining { "quarantine" } else { "delete" },
         plan::fmt_bytes(removed_bytes)
     );
+    if whole_files > 0 {
+        println!(
+            "To move whole: {whole_files} files ({}) in folders whose destination does not exist yet (renamed in one step on the same disk).",
+            plan::fmt_bytes(whole_bytes)
+        );
+    }
+    if conflict_wins.0 + conflict_wins.1 > 0 {
+        println!(
+            "Conflicts settled by modification time: {} won by the source (the destination's older file is set aside), {} by the destination (the source's older file goes with its folder).",
+            conflict_wins.0, conflict_wins.1
+        );
+    }
     if quarantining {
         println!(
             "Removed items are moved into {} inside the root they are under; nothing is freed until you delete those folders.",
@@ -257,7 +320,12 @@ pub fn run_apply(
     }
     if options.dry_run {
         for (entry, result) in entries.iter().zip(&checked) {
-            if matches!(result, apply::Checked::Sort { .. }) {
+            let has_detail = match result {
+                apply::Checked::Sort { .. } => true,
+                apply::Checked::Merge { conflicts, .. } => !conflicts.is_empty(),
+                _ => false,
+            };
+            if has_detail {
                 println!("{}", entry.describe());
                 apply::run_entry(conn, entry, options, &mut |message| println!("  {message}"))?;
             }
@@ -392,46 +460,6 @@ pub fn run_dup_dirs(
             show_dup_dir_db_removed(path);
         }
         show_dup_dir_group_end();
-    }
-    Ok(())
-}
-
-pub fn run_merge(
-    conn: &Connection,
-    canon: &Path,
-    sources: &[&Path],
-    no_confirmation: bool,
-    options: &merge::MergeOptions,
-) -> Result<()> {
-    for &source in sources {
-        if source == canon {
-            show_merge_skipped_self(source);
-            continue;
-        }
-        show_merge_header(source, canon);
-        let (score, intersection, union) = merge::similarity_score(conn, canon, source)?;
-        show_merge_similarity(score, intersection, union);
-        if score < merge::SIMILARITY_THRESHOLD && !no_confirmation && !options.dry_run {
-            if !prompt_low_similarity(merge::SIMILARITY_THRESHOLD)? {
-                show_merge_skipped();
-                continue;
-            }
-        }
-        let stats = merge::execute_merge(
-            conn,
-            canon,
-            source,
-            no_confirmation,
-            options,
-            |rel, dest_abs, dest_mtime, src_abs, src_mtime| {
-                let choice = prompt_merge_conflict(rel, dest_abs, dest_mtime, src_abs, src_mtime)?;
-                Ok(choice)
-            },
-        )?;
-        show_merge_summary(&stats, options);
-    }
-    if options.dry_run {
-        println!("Dry run: nothing was changed.");
     }
     Ok(())
 }
@@ -645,98 +673,6 @@ pub fn show_dup_dir_db_removed(path: &str) {
 
 pub fn show_dup_dir_group_end() {
     println!();
-}
-
-// ---------------------------------------------------------------------------
-// Merge (merge.rs)
-// ---------------------------------------------------------------------------
-
-pub fn show_merge_skipped_self(path: &Path) {
-    println!(
-        "Skipping: source is the same as canon ({}).",
-        path.display()
-    );
-}
-
-pub fn show_merge_header(source: &Path, canon: &Path) {
-    println!(
-        "\n--- Merging {} into {} ---",
-        source.display(),
-        canon.display()
-    );
-}
-
-pub fn show_merge_similarity(score: f64, intersection: usize, union: usize) {
-    println!(
-        "  Similarity to canon: {:.1}%  ({} shared hashes, {} total unique)",
-        score * 100.0,
-        intersection,
-        union,
-    );
-}
-
-pub fn prompt_low_similarity(threshold: f64) -> Result<bool> {
-    print!(
-        "  Warning: similarity is below {:.0}%. Merge anyway? [y/N] > ",
-        threshold * 100.0
-    );
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim().eq_ignore_ascii_case("y"))
-}
-
-pub fn show_merge_skipped() {
-    println!("  Skipped.");
-}
-
-pub fn prompt_merge_conflict(
-    rel: &Path,
-    canon_path: &Path,
-    canon_mtime: i64,
-    source_path: &Path,
-    source_mtime: i64,
-) -> Result<merge::ConflictChoice> {
-    println!("  Conflict: {}", rel.display());
-    println!(
-        "    [1] keep canon  {} ({})",
-        canon_path.display(),
-        utils::fmt_mtime(canon_mtime)
-    );
-    println!(
-        "    [2] keep source {} ({})",
-        source_path.display(),
-        utils::fmt_mtime(source_mtime)
-    );
-    loop {
-        print!("    [1] keep canon  [2] keep source  [s] skip > ");
-        io::stdout().flush()?;
-        let mut line = String::new();
-        io::stdin().lock().read_line(&mut line)?;
-        match line.trim().to_ascii_lowercase().as_str() {
-            "1" => return Ok(merge::ConflictChoice::KeepCanon),
-            "2" => return Ok(merge::ConflictChoice::KeepSource),
-            "s" => return Ok(merge::ConflictChoice::Skip),
-            _ => println!("    Please enter 1, 2, or s."),
-        }
-    }
-}
-
-pub fn show_merge_summary(stats: &merge::MergeStats, options: &merge::MergeOptions) {
-    let (would, set_aside) = (
-        if options.dry_run { "would be " } else { "" },
-        if options.purge { "deleted" } else { "quarantined" },
-    );
-    println!(
-        "  Done: {} file(s) {would}moved into canon, {} identical duplicate(s) {would}{set_aside}, {} skipped.",
-        stats.moved, stats.deleted_dups, stats.skipped
-    );
-    if stats.replaced + stats.kept_canon > 0 {
-        println!(
-            "  Conflicts (different content, same path): {} won by the source, whose older canon file {would}{set_aside}; {} won by canon, whose older source file {would}{set_aside}.",
-            stats.replaced, stats.kept_canon
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------

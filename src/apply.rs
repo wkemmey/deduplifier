@@ -50,6 +50,7 @@ pub enum Entry {
         from: PathBuf,
         into: PathBuf,
         delete_source: bool,
+        conflicts: plan::ConflictMode,
         line: usize,
     },
     Junk {
@@ -134,7 +135,7 @@ pub fn parse_plan_file(text: &str) -> std::result::Result<Parsed, Vec<String>> {
     for block in &blocks {
         match block.action.as_str() {
             // informational blocks: nothing to do
-            "FAMILY" | "REVIEW" => {}
+            "FAMILY" | "REVIEW" | "UNPLACED" => {}
             "ROOT" => {
                 let path = take_path(block, "path", &mut errors);
                 reject_unknown(block, &["path"], &mut errors);
@@ -151,7 +152,19 @@ pub fn parse_plan_file(text: &str) -> std::result::Result<Parsed, Vec<String>> {
             "MERGE" => {
                 let from = take_path(block, "from", &mut errors);
                 let into = take_path(block, "into", &mut errors);
-                reject_unknown(block, &["from", "into", "delete-source"], &mut errors);
+                reject_unknown(block, &["from", "into", "delete-source", "conflicts"], &mut errors);
+                let conflicts = match find_field(block, "conflicts") {
+                    None => Some(plan::ConflictMode::KeepBoth),
+                    Some((value, number)) => {
+                        let mode = plan::ConflictMode::parse(value);
+                        if mode.is_none() {
+                            errors.push(format!(
+                                "line {number}: conflicts must be keep-both or newest, not `{value}`"
+                            ));
+                        }
+                        mode
+                    }
+                };
                 let delete_source = match find_field(block, "delete-source") {
                     None => Some(true),
                     Some((value, _)) if value.eq_ignore_ascii_case("yes") => Some(true),
@@ -163,11 +176,14 @@ pub fn parse_plan_file(text: &str) -> std::result::Result<Parsed, Vec<String>> {
                         None
                     }
                 };
-                if let (Some(from), Some(into), Some(delete_source)) = (from, into, delete_source) {
+                if let (Some(from), Some(into), Some(delete_source), Some(conflicts)) =
+                    (from, into, delete_source, conflicts)
+                {
                     entries.push(Entry::Merge {
                         from,
                         into,
                         delete_source,
+                        conflicts,
                         line: block.line,
                     });
                 }
@@ -189,7 +205,7 @@ pub fn parse_plan_file(text: &str) -> std::result::Result<Parsed, Vec<String>> {
                 }
             }
             other => errors.push(format!(
-                "line {}: unknown block type `{other}` (expected ROOT, DELETE, MERGE, JUNK, SORT, FAMILY or REVIEW)",
+                "line {}: unknown block type `{other}` (expected ROOT, DELETE, MERGE, JUNK, SORT, FAMILY, REVIEW or UNPLACED)",
                 block.line
             )),
         }
@@ -498,6 +514,13 @@ pub enum Checked {
         bytes: u64,
         already_present: usize,
         delete_source: bool,
+        /// With `conflicts: newest`: files at an already-used path, and which side wins.
+        conflicts: Vec<Conflict>,
+    },
+    /// The destination does not exist yet: the whole folder is renamed into place.
+    Move {
+        files: usize,
+        bytes: u64,
     },
     Junk {
         files: usize,
@@ -516,13 +539,26 @@ pub struct Copy {
     pub dest: PathBuf,
     pub hash: String,
     pub size: u64,
+    /// `dest` holds an older file that must be set aside first.
+    pub replace: bool,
+}
+
+/// Two different files at the same path, one in the source and one in the destination.
+#[derive(Debug)]
+pub struct Conflict {
+    pub rel: String,
+    pub from_size: u64,
+    pub from_mtime: i64,
+    pub into_size: u64,
+    pub into_mtime: i64,
+    pub from_wins: bool,
 }
 
 pub fn check_entry(conn: &Connection, entry: &Entry, cache: &mut Cache) -> Result<Checked> {
     match entry {
         Entry::Delete { src, keep, .. } => check_delete(conn, src, keep, cache),
-        Entry::Merge { from, into, delete_source, .. } => {
-            check_merge(conn, from, into, *delete_source, cache)
+        Entry::Merge { from, into, delete_source, conflicts, .. } => {
+            check_merge(conn, from, into, *delete_source, *conflicts, cache)
         }
         Entry::Junk { path, .. } => check_junk(path),
         Entry::Sort { from, into, canon, .. } => check_sort(from, into, canon),
@@ -637,6 +673,7 @@ fn check_merge(
     from: &Path,
     into: &Path,
     delete_source: bool,
+    conflict_mode: plan::ConflictMode,
     cache: &mut Cache,
 ) -> Result<Checked> {
     if !from.exists() {
@@ -645,8 +682,11 @@ fn check_merge(
     if !from.is_dir() {
         bail!("{} is not a folder", from.display());
     }
+    if fs::symlink_metadata(into).is_err() {
+        return check_move(from, into, delete_source);
+    }
     if !into.is_dir() {
-        bail!("destination {} does not exist", into.display());
+        bail!("destination {} is not a folder", into.display());
     }
     let (real_from, real_into) = (from.canonicalize()?, into.canonicalize()?);
     if overlaps(&real_from, &real_into) {
@@ -699,9 +739,35 @@ fn check_merge(
             dest: into.join(&file.rel),
             hash: verified_hash(conn, file)?,
             size: file.size,
+            replace: false,
         });
     }
+    let mut conflicts: Vec<Conflict> = Vec::new();
     for file in &clashing {
+        let target = into.join(&file.rel);
+        // `newest` settles it by modification time, when the other is an ordinary file
+        if conflict_mode == plan::ConflictMode::Newest && regular_file_inside(&target, &real_into) {
+            let existing = file_info(&target, file.rel.clone())?;
+            let from_wins = file.mtime > existing.mtime;
+            conflicts.push(Conflict {
+                rel: file.rel.clone(),
+                from_size: file.size,
+                from_mtime: file.mtime,
+                into_size: existing.size,
+                into_mtime: existing.mtime,
+                from_wins,
+            });
+            if from_wins {
+                copies.push(Copy {
+                    src: file.path.clone(),
+                    dest: target,
+                    hash: verified_hash(conn, file)?,
+                    size: file.size,
+                    replace: true,
+                });
+            }
+            continue;
+        }
         let dest_rel = plan::suffixed_rel(&file.rel, from_name, &mut taken, |candidate| {
             fs::symlink_metadata(into.join(candidate)).is_ok()
         });
@@ -710,9 +776,11 @@ fn check_merge(
             dest: into.join(dest_rel),
             hash: verified_hash(conn, file)?,
             size: file.size,
+            replace: false,
         });
     }
     copies.sort_by(|a, b| a.dest.cmp(&b.dest));
+    conflicts.sort_by(|a, b| a.rel.cmp(&b.rel));
 
     Ok(Checked::Merge {
         copies,
@@ -720,7 +788,37 @@ fn check_merge(
         bytes: from_files.iter().map(|f| f.size).sum(),
         already_present,
         delete_source,
+        conflicts,
     })
+}
+
+/// The destination does not exist: moving the folder there loses nothing and mixes nothing,
+/// so it is renamed whole (instantly, on one disk) and no file-by-file checks are needed.
+fn check_move(from: &Path, into: &Path, delete_source: bool) -> Result<Checked> {
+    if !delete_source {
+        bail!(
+            "destination {} does not exist; use delete-source: yes to move the folder there",
+            into.display()
+        );
+    }
+    if overlaps(from, into) {
+        bail!("{} and {} overlap", from.display(), into.display());
+    }
+    let parent_ok = into.parent().is_some_and(|p| {
+        // an ancestor that exists and is a folder, so the destination can be made
+        p.ancestors().find(|a| a.exists()).is_some_and(|a| a.is_dir())
+    });
+    if !parent_ok {
+        bail!("cannot create the destination {}", into.display());
+    }
+    let (mut files, mut bytes) = (0usize, 0u64);
+    for entry in WalkDir::new(from).follow_links(false).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            files += 1;
+            bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    Ok(Checked::Move { files, bytes })
 }
 
 fn check_junk(path: &Path) -> Result<Checked> {
@@ -797,6 +895,16 @@ pub fn prepare_quarantine(entries: &[Entry], options: &Options) -> Result<()> {
                 needed.push(dir);
             }
         }
+        // a `newest` merge may set aside files already in the destination
+        if let Entry::Merge { into, conflicts: plan::ConflictMode::Newest, .. } = entry {
+            if into.exists() {
+                if let Some(dir) = options.quarantine_for(into)? {
+                    if !needed.contains(&dir) {
+                        needed.push(dir);
+                    }
+                }
+            }
+        }
     }
     for dir in needed {
         if options.dry_run {
@@ -858,7 +966,7 @@ pub fn run_entry(
         }
         (
             Entry::Merge { from, into, .. },
-            Checked::Merge { copies, files, bytes, delete_source, .. },
+            Checked::Merge { copies, files, bytes, delete_source, conflicts, .. },
         ) => {
             outcome.copied_files = copies.len();
             outcome.copied_bytes = copies.iter().map(|c| c.size).sum();
@@ -866,9 +974,24 @@ pub fn run_entry(
                 outcome.removed_files = files;
                 outcome.removed_bytes = bytes;
             }
-            if !options.dry_run {
+            if options.dry_run {
+                for c in &conflicts {
+                    on_event(&format!(
+                        "Conflict {}: source {} bytes, {}; destination {} bytes, {} -> {} wins",
+                        c.rel,
+                        c.from_size,
+                        format_mtime(c.from_mtime),
+                        c.into_size,
+                        format_mtime(c.into_mtime),
+                        if c.from_wins { "the source" } else { "the destination" },
+                    ));
+                }
+            } else {
                 let mut moved = 0usize;
                 for copy in &copies {
+                    if copy.replace {
+                        set_aside(conn, &copy.dest, options, on_event)?;
+                    }
                     // `from` is going away, so what only it has can be moved: on one disk that
                     // is a rename, which keeps every date and needs no extra space. Across
                     // disks, or if `from` is to stay, it is copied.
@@ -883,9 +1006,19 @@ pub fn run_entry(
                 outcome.moved_files += moved;
                 outcome.copied_files = copies.len() - moved;
                 if delete_source {
-                    confirm_covered(conn, from, into)?;
+                    // a source file that lost a conflict is meant to go with the folder
+                    let lost: HashSet<&str> =
+                        conflicts.iter().filter(|c| !c.from_wins).map(|c| c.rel.as_str()).collect();
+                    confirm_covered(conn, from, into, &lost)?;
                     remove_tree(conn, from, options, on_event)?;
                 }
+            }
+        }
+        (Entry::Merge { from, into, .. }, Checked::Move { files, bytes }) => {
+            outcome.moved_files += files;
+            outcome.moved_bytes = bytes;
+            if !options.dry_run {
+                move_whole_folder(conn, from, into, on_event)?;
             }
         }
         (Entry::Sort { from, into, canon, .. }, Checked::Sort { files, bytes }) => {
@@ -1002,10 +1135,14 @@ fn copy_verified(conn: &Connection, copy: &Copy) -> Result<()> {
     Ok(())
 }
 
-/// After a merge: every file in `from` must now be in `into`, or `from` stays.
-fn confirm_covered(conn: &Connection, from: &Path, into: &Path) -> Result<()> {
+/// After a merge: every file in `from` must now be in `into`, or `from` stays. Files whose
+/// relative path is in `lost` are the older side of a `newest` conflict and go with `from`.
+fn confirm_covered(conn: &Connection, from: &Path, into: &Path, lost: &HashSet<&str>) -> Result<()> {
     let into_hashes = hashes_of(conn, &list_files(into)?)?;
     for file in list_files(from)? {
+        if lost.contains(file.rel.as_str()) {
+            continue;
+        }
         if !into_hashes.contains(&verified_hash(conn, &file)?) {
             bail!(
                 "refusing to remove {}: {} is not in {}",
@@ -1016,6 +1153,80 @@ fn confirm_covered(conn: &Connection, from: &Path, into: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Move a file out of the way (into the quarantine of the root it is under, or delete it
+/// with `--purge`) and forget its database record.
+fn set_aside(
+    conn: &Connection,
+    path: &Path,
+    options: &Options,
+    on_event: &mut impl FnMut(&str),
+) -> Result<()> {
+    match options.quarantine_for(path)? {
+        Some(dir) => {
+            let dest = file_system::quarantine(path, &dir)?;
+            on_event(&format!("Quarantined {} -> {}", path.display(), dest.display()));
+        }
+        None => {
+            file_system::delete_file(path)?;
+            on_event(&format!("Removed {}", path.display()));
+        }
+    }
+    db::remove_file(conn, path)
+}
+
+/// Rename a folder to a destination that does not exist. If that cannot be done (typically a
+/// different disk), move its files one by one, each copy checked before the original goes.
+fn move_whole_folder(
+    conn: &Connection,
+    from: &Path,
+    into: &Path,
+    on_event: &mut impl FnMut(&str),
+) -> Result<()> {
+    if let Some(parent) = into.parent() {
+        file_system::create_dir_all_unlocking(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    if file_system::rename_unlocking(from, into).is_ok() {
+        db::move_subtree(conn, from, into)?;
+        on_event(&format!("Moved {} -> {}", from.display(), into.display()));
+        return Ok(());
+    }
+    file_system::create_dir_all_unlocking(into)
+        .with_context(|| format!("creating {}", into.display()))?;
+    for entry in WalkDir::new(from).follow_links(false).into_iter().flatten() {
+        let rel = entry.path().strip_prefix(from)?;
+        let dest = into.join(rel);
+        if entry.file_type().is_dir() {
+            file_system::create_dir_all_unlocking(&dest)?;
+        } else if entry.file_type().is_file() {
+            file_system::move_file(entry.path(), &dest)?;
+            db::move_file(conn, entry.path(), &dest)?;
+        }
+    }
+    file_system::delete_empty_subdirs(from)?;
+    if fs::remove_dir(from).is_err() {
+        on_event(&format!("Some items remain in {} (not regular files)", from.display()));
+    }
+    on_event(&format!("Moved {} -> {} file by file", from.display(), into.display()));
+    Ok(())
+}
+
+fn format_mtime(mtime: i64) -> String {
+    let secs = u64::try_from(mtime).unwrap_or(0);
+    let days = secs / 86_400;
+    // civil date from days since 1970-01-01
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn remove_tree(
@@ -1068,7 +1279,13 @@ mod tests {
     }
 
     fn merge(from: &Path, into: &Path, delete_source: bool) -> Entry {
-        Entry::Merge { from: from.to_path_buf(), into: into.to_path_buf(), delete_source, line: 1 }
+        Entry::Merge {
+            from: from.to_path_buf(),
+            into: into.to_path_buf(),
+            delete_source,
+            conflicts: plan::ConflictMode::KeepBoth,
+            line: 1,
+        }
     }
 
     fn check(conn: &Connection, entry: &Entry) -> Result<Checked> {
@@ -1132,7 +1349,7 @@ REVIEW
             entries,
             vec![
                 Entry::Delete { src: abs("/a/one").into(), keep: abs("/b/one").into(), line: 2 },
-                Entry::Merge { from: abs("/a/two").into(), into: abs("/b/two").into(), delete_source: false, line: 7 },
+                Entry::Merge { from: abs("/a/two").into(), into: abs("/b/two").into(), delete_source: false, conflicts: plan::ConflictMode::KeepBoth, line: 7 },
                 Entry::Junk { path: abs("/a/x.app").into(), line: 12 },
             ]
         );
@@ -1514,6 +1731,143 @@ REVIEW
         assert_eq!(fs::read_to_string(&landed).unwrap(), "only in from");
         assert_eq!(fs::metadata(&landed).unwrap().modified().unwrap(), mtime);
         assert!(!dir.path().join("from").exists());
+    }
+
+    fn merge_newest(from: &Path, into: &Path) -> Entry {
+        Entry::Merge {
+            from: from.to_path_buf(),
+            into: into.to_path_buf(),
+            delete_source: true,
+            conflicts: plan::ConflictMode::Newest,
+            line: 1,
+        }
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn parses_the_conflicts_setting_and_rejects_a_mistyped_one() {
+        let text = format!(
+            "MERGE\n  from: {}\n  into: {}\n  conflicts: newest\n",
+            abs("/a/x"),
+            abs("/b/x")
+        );
+        match &parse_plan(&text).unwrap()[0] {
+            Entry::Merge { conflicts, .. } => assert_eq!(*conflicts, plan::ConflictMode::Newest),
+            other => panic!("{other:?}"),
+        }
+        // an older plan without the line keeps both files, as before
+        let old = format!("MERGE\n  from: {}\n  into: {}\n", abs("/a/x"), abs("/b/x"));
+        match &parse_plan(&old).unwrap()[0] {
+            Entry::Merge { conflicts, .. } => assert_eq!(*conflicts, plan::ConflictMode::KeepBoth),
+            other => panic!("{other:?}"),
+        }
+        let bad = format!("MERGE\n  from: {}\n  into: {}\n  conflicts: newset\n", abs("/a/x"), abs("/b/x"));
+        assert!(parse_plan(&bad).is_err());
+        assert!(parse_plan(&format!("UNPLACED\n  dir: {}\n", abs("/a/x"))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn merge_newest_puts_the_later_file_at_the_path_and_quarantines_the_other() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (from, into) = (dir.path().join("from"), dir.path().join("into"));
+        for i in 1..=5 {
+            write(dir.path(), &format!("from/f{i}.jpg"), &format!("photo{i}"));
+            write(dir.path(), &format!("into/f{i}.jpg"), &format!("photo{i}"));
+        }
+        // the source's version is newer here ...
+        write(dir.path(), "from/a.jpg", "newer from");
+        write(dir.path(), "into/a.jpg", "older into");
+        set_mtime(&from.join("a.jpg"), 1_400_000_000);
+        set_mtime(&into.join("a.jpg"), 1_300_000_000);
+        // ... and older here
+        write(dir.path(), "from/b.jpg", "older from");
+        write(dir.path(), "into/b.jpg", "newer into");
+        set_mtime(&from.join("b.jpg"), 1_300_000_000);
+        set_mtime(&into.join("b.jpg"), 1_400_000_000);
+        let options = Options {
+            quarantine_roots: Some(vec![dir.path().to_path_buf()]),
+            ..Options::default()
+        };
+
+        let entry = merge_newest(&from, &into);
+        match check(&conn, &entry).unwrap() {
+            Checked::Merge { conflicts, .. } => {
+                assert_eq!(conflicts.len(), 2);
+                assert!(conflicts.iter().any(|c| c.rel == "a.jpg" && c.from_wins));
+                assert!(conflicts.iter().any(|c| c.rel == "b.jpg" && !c.from_wins));
+            }
+            other => panic!("{other:?}"),
+        }
+        let outcome = run_entry(&conn, &entry, &options, &mut |_| ()).unwrap();
+
+        assert_eq!(outcome.moved_files, 1);
+        assert_eq!(fs::read_to_string(into.join("a.jpg")).unwrap(), "newer from");
+        assert_eq!(fs::metadata(into.join("a.jpg")).unwrap().modified().unwrap(),
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_400_000_000));
+        assert_eq!(fs::read_to_string(into.join("b.jpg")).unwrap(), "newer into");
+        assert!(!from.exists());
+        let aside = tree(&dir.path().join(file_system::QUARANTINE_DIR));
+        assert!(aside.iter().any(|p| p.ends_with("a.jpg")), "the older destination file: {aside:?}");
+        assert!(aside.iter().any(|p| p.ends_with("b.jpg")), "the older source file: {aside:?}");
+        assert!(db::get_file(&conn, &from.join("a.jpg")).unwrap().is_none());
+    }
+
+    #[test]
+    fn merge_newest_dry_run_lists_each_conflict_and_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let (from, into) = (dir.path().join("from"), dir.path().join("into"));
+        for i in 1..=5 {
+            write(dir.path(), &format!("from/f{i}.jpg"), &format!("photo{i}"));
+            write(dir.path(), &format!("into/f{i}.jpg"), &format!("photo{i}"));
+        }
+        write(dir.path(), "from/a.jpg", "newer from");
+        write(dir.path(), "into/a.jpg", "older into");
+        set_mtime(&from.join("a.jpg"), 1_400_000_000);
+        set_mtime(&into.join("a.jpg"), 1_300_000_000);
+        let mut lines: Vec<String> = Vec::new();
+        let dry = Options { dry_run: true, ..Options::default() };
+
+        run_entry(&conn, &merge_newest(&from, &into), &dry, &mut |m| lines.push(m.to_string())).unwrap();
+
+        assert!(lines.iter().any(|l| l.contains("a.jpg") && l.contains("the source wins")), "{lines:?}");
+        assert_eq!(fs::read_to_string(into.join("a.jpg")).unwrap(), "older into");
+        assert!(from.join("a.jpg").exists());
+    }
+
+    #[test]
+    fn a_merge_into_a_folder_that_does_not_exist_renames_the_whole_folder() {
+        let dir = tempdir().unwrap();
+        let conn = open_db();
+        let from = dir.path().join("old/music");
+        write(dir.path(), "old/music/a/1.mp3", "one");
+        write(dir.path(), "old/music/a/2.mp3", "two");
+        write(dir.path(), "old/music/notes.xyz", "n");
+        // a project is fine to move whole: nothing gets mixed
+        write(dir.path(), "old/music/Makefile", "all:");
+        db::upsert_file(&conn, &from.join("a/1.mp3"), "h1", 3, 5).unwrap();
+        let into = dir.path().join("canon/media/music");
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&from).unwrap());
+        let entry = merge(&from, &into, true);
+
+        assert!(matches!(check(&conn, &entry), Ok(Checked::Move { files: 4, .. })));
+        let outcome = run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
+
+        assert_eq!(outcome.moved_files, 4);
+        assert!(into.join("a/1.mp3").exists() && !from.exists());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&into).unwrap()), inode, "the folder itself was renamed");
+        let record = db::get_file(&conn, &into.join("a/1.mp3")).unwrap().unwrap();
+        assert_eq!((record.hash.as_str(), record.modified), ("h1", 5));
+        assert!(db::get_file(&conn, &from.join("a/1.mp3")).unwrap().is_none());
+        // running it again finds nothing to do
+        assert!(run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap().already_done);
     }
 
     #[test]

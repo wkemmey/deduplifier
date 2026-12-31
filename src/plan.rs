@@ -26,6 +26,8 @@ use std::path::Path;
 use crate::classify::{self, FileClass, JunkKind};
 use crate::labels;
 
+pub mod route;
+
 const SEP: char = std::path::MAIN_SEPARATOR;
 
 /// Sibling directories are related only if they share at least this many relative paths…
@@ -111,6 +113,34 @@ pub struct Add {
     pub dest_rel: String,
 }
 
+/// What a merge does with a file that has the same path as one already in the destination
+/// but different content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictMode {
+    /// Copy it next to the other one as `name (from <folder>).ext`; both stay.
+    #[default]
+    KeepBoth,
+    /// The one modified later ends up at that path; the other is set aside (quarantined).
+    Newest,
+}
+
+impl ConflictMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            ConflictMode::KeepBoth => "keep-both",
+            ConflictMode::Newest => "newest",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "keep-both" => Some(ConflictMode::KeepBoth),
+            "newest" => Some(ConflictMode::Newest),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Merge {
     pub from: String,
@@ -121,6 +151,7 @@ pub struct Merge {
     pub bytes: u64,
     pub add_bytes: u64,
     pub delete_source: bool,
+    pub conflicts: ConflictMode,
     pub into_under_canon: bool,
     pub dropped_label: Option<String>,
 }
@@ -1090,6 +1121,7 @@ pub fn build_plan(rows: Vec<FileRow>, roots: &[String], canon: Option<&str>) -> 
                 bytes: cand.bytes,
                 add_bytes,
                 delete_source: true,
+                conflicts: ConflictMode::KeepBoth,
                 into_under_canon: in_canon(keep),
                 dropped_label,
             }),
@@ -1322,6 +1354,8 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
     let _ = writeln!(out, "#   DELETE  src: is removed; keep: must still hold all of its content.");
     let _ = writeln!(out, "#   MERGE   files only in from: are moved (same disk) or copied into into: (never overwriting), then from: is removed.");
     let _ = writeln!(out, "#           Set delete-source: no to keep from: after the copy.");
+    let _ = writeln!(out, "#           conflicts: keep-both adds a clashing file as 'name (from <folder>).ext'; conflicts: newest");
+    let _ = writeln!(out, "#           keeps whichever is modified later at that path and quarantines the other.");
     let _ = writeln!(out, "#   FAMILY  dirs that look like versions of one thing; nothing inside is touched.");
     let _ = writeln!(out, "#   JUNK    path: is regenerable or system clutter (apps, previews, recycle bins); removed outright.");
     let _ = writeln!(out, "#           Unlike the others, no other copy is kept; the evidence says how much exists nowhere else.");
@@ -1420,6 +1454,7 @@ pub fn render(plan: &Plan, roots: &[String]) -> String {
         let _ = writeln!(out, "  from: {}", m.from);
         let _ = writeln!(out, "  into: {}", m.into);
         let _ = writeln!(out, "  delete-source: {}", if m.delete_source { "yes" } else { "no" });
+        let _ = writeln!(out, "  conflicts: {}", m.conflicts.name());
         let renamed = m.adds.iter().filter(|a| a.rel != a.dest_rel).count();
         let _ = writeln!(
             out,

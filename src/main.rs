@@ -5,7 +5,6 @@ mod duplicates;
 mod file_system;
 mod hashing;
 mod labels;
-mod merge;
 mod photos;
 mod plan;
 mod scan;
@@ -63,22 +62,6 @@ to merge them: unique files from the source are copied into the destination, and
 true duplicates in the source are deleted. After a merge you should re-run \
 without --similarity to detect any new exact duplicates that were created.")]
     similarity: Option<Option<f64>>,
-
-    /// merge two directory trees together
-    #[arg(long, long_help = "\
-Merge two or more directory trees into --canon. Every file found under the \
-source directories (any directory that is not --canon) is moved into the \
-matching subdirectory path under --canon; a folder --canon does not have yet is \
-renamed into place whole (instant, and every date is kept). If a file with identical \
-content already exists in --canon it is a true duplicate, and the source's copy is set aside. \
-If a file with the same relative path but different content exists in both places, \
-the conflict is resolved by mtime: the newer file ends up in --canon (moved there, so \
-it keeps its dates) and the older one is set aside. Set-aside files go into \
-dedup_quarantine inside --canon or the source, whichever they were in; --purge deletes \
-them instead. --dry-run reports what would happen without changing anything. Without \
---no-confirmation you are prompted for each conflict and can choose to keep canon, keep \
-source, or skip. The database is updated to reflect every move and removal.")]
-    merge: bool,
 
     /// sort photos into a date-based folder hierarchy
     #[arg(long, long_help = "\
@@ -141,6 +124,18 @@ any block you disagree with; anything not listed is left alone. Lines starting w
 '#' are comments. An existing NAME.plan is never overwritten.")]
     plan: Option<PathBuf>,
 
+    /// write a reviewable plan suggesting where folders outside canon belong, to NAME.plan
+    #[arg(long, value_name = "NAME", value_parser = plan::plan_file_name, long_help = "\
+Requires --canon. For every folder outside canon that --plan could not delete, suggest the \
+canon folder it belongs in, as MERGE blocks (delete-source: yes, conflicts: newest) that \
+--apply carries out; folders it cannot place are listed as UNPLACED for you to decide, and \
+you can add MERGE blocks of your own. Evidence, strongest first: files already in a canon \
+folder at the same relative paths; the same folder name with the same parent names or \
+subfolder names; a distinctive name that only one canon folder has. Generic names and ties \
+are never guessed. A folder canon does not have is simply renamed into place. \
+An existing NAME.plan is never overwritten.")]
+    plan_move: Option<PathBuf>,
+
     /// carry out the plan file NAME.plan written by --plan (verifies everything first)
     #[arg(long, value_name = "NAME", value_parser = plan::plan_file_name, long_help = "\
 Carry out the plan file NAME.plan written by --plan (give the name without the \
@@ -158,16 +153,15 @@ interruption: entries whose source is already gone are skipped. Unless \
 Directory hashes in the database are refreshed by the next scan.")]
     apply: Option<PathBuf>,
 
-    /// with --apply or --merge: verify and report only; change nothing
+    /// with --apply: verify and report only; change nothing
     #[arg(long, long_help = "\
 With --apply, verify every entry and report what would happen, but change nothing. \
-With --merge, report what would be moved and which file would win each conflict \
-(by modification time, without asking), but change nothing.")]
+A MERGE with conflicts: newest lists each conflict with both sides' sizes and dates.")]
     dry_run: bool,
 
-    /// with --apply or --merge: delete removed items outright instead of quarantining them
+    /// with --apply: delete removed items outright instead of quarantining them
     #[arg(long, long_help = "\
-By default --apply and --merge move everything they remove into a folder named \
+By default --apply moves everything it removes into a folder named \
 dedup_quarantine inside the scanned root the item was under (each root is on its own \
 disk or folder, so the move is a fast rename), numbered 00000_<name>, 00001_<name>, … with where each came from \
 recorded in dedup_quarantine/manifest.txt. Scans and plans ignore those folders. Delete \
@@ -188,8 +182,7 @@ sets of directories, or to keep the database next to the files being managed.")]
 Designates one directory as the canonical copy. With --dup-dirs and --delete, \
 when a duplicate group contains a directory under --canon, that copy is \
 automatically kept and the others are deleted without prompting (unless the \
-group has no canon member, in which case you are still asked). With --merge, \
-all other directories are merged into --canon. With --sort-photos, date-based \
+group has no canon member, in which case you are still asked). With --sort-photos, date-based \
 subdirectories are created inside --canon and all media files are moved there. \
 Canon is always scanned first so its hashes are in the database before any \
 other directory is processed.")]
@@ -299,9 +292,9 @@ fn main() -> Result<()> {
         args.dup_dirs,
         args.dup_files,
         args.similarity.is_some(),
-        args.merge,
         args.sort_photos,
         args.plan.is_some(),
+        args.plan_move.is_some(),
         args.apply.is_some(),
     ]
     .iter()
@@ -309,21 +302,26 @@ fn main() -> Result<()> {
     .count();
     if op_count == 0 {
         eprintln!(
-            "Error: specify one of --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, --plan, or --apply."
+            "Error: specify one of --dup-dirs, --dup-files, --similarity, --sort-photos, --plan, --plan-move, or --apply."
         );
         std::process::exit(1);
     }
     if op_count > 1 {
         eprintln!(
-            "Error: --dup-dirs, --dup-files, --similarity, --merge, --sort-photos, --plan, and --apply are mutually exclusive."
+            "Error: --dup-dirs, --dup-files, --similarity, --sort-photos, --plan, --plan-move, and --apply are mutually exclusive."
         );
         std::process::exit(1);
     }
-    if (args.dry_run || args.purge) && args.apply.is_none() && !args.merge {
-        eprintln!("Error: --dry-run and --purge only apply to --apply and --merge.");
+    if (args.dry_run || args.purge) && args.apply.is_none() {
+        eprintln!("Error: --dry-run and --purge only apply to --apply.");
         std::process::exit(1);
     }
-    if let Some(out) = args.plan.as_deref().filter(|p| p.exists()) {
+    if let Some(out) = args
+        .plan
+        .as_deref()
+        .or(args.plan_move.as_deref())
+        .filter(|p| p.exists())
+    {
         eprintln!(
             "Error: {} already exists; remove it or choose another name (plans are never overwritten).",
             out.display()
@@ -374,9 +372,9 @@ fn main() -> Result<()> {
         DupDirs,
         DupFiles,
         Similarity(f64),
-        Merge { canon: &'a Path },
         SortPhotos { canon: &'a Path },
         Plan { out: &'a Path },
+        PlanMove { out: &'a Path, canon: &'a Path },
     }
 
     let op = if args.dup_dirs {
@@ -385,20 +383,14 @@ fn main() -> Result<()> {
         Op::DupFiles
     } else if let Some(out) = args.plan.as_deref() {
         Op::Plan { out }
-    } else if let Some(threshold_opt) = args.similarity {
-        Op::Similarity(threshold_opt.unwrap_or(0.85))
-    } else if args.merge {
-        if !args.delete {
-            eprintln!(
-                "Error: --merge requires --delete, because it will delete files without prompting."
-            );
-            std::process::exit(1);
-        }
+    } else if let Some(out) = args.plan_move.as_deref() {
         let canon = canon.as_deref().unwrap_or_else(|| {
-            eprintln!("Error: --merge requires --canon to specify the merge target.");
+            eprintln!("Error: --plan-move requires --canon, the tree the folders are moved into.");
             std::process::exit(1);
         });
-        Op::Merge { canon }
+        Op::PlanMove { out, canon }
+    } else if let Some(threshold_opt) = args.similarity {
+        Op::Similarity(threshold_opt.unwrap_or(0.85))
     } else {
         // sort_photos (op_count check above guarantees exactly one op)
         if !args.delete || !args.no_confirmation {
@@ -434,24 +426,13 @@ fn main() -> Result<()> {
             ui::show_section("Building consolidation plan");
             ui::run_plan(&conn, &all_directories, canon.as_deref(), out)?;
         }
+        Op::PlanMove { out, canon } => {
+            ui::show_section("Suggesting where folders outside canon belong");
+            ui::run_plan_move(&conn, &all_directories, canon, out)?;
+        }
         Op::Similarity(threshold) => {
             ui::show_similarity_section(threshold);
             ui::run_similar(&conn, threshold, &all_directories, true)?;
-        }
-        Op::Merge { canon } => {
-            let sources: Vec<&Path> = all_directories
-                .iter()
-                .copied()
-                .filter(|&p| p != canon)
-                .collect();
-            ui::show_section("Merging directories into canon");
-            ui::run_merge(
-                &conn,
-                canon,
-                &sources,
-                args.no_confirmation,
-                &merge::MergeOptions { dry_run: args.dry_run, purge: args.purge },
-            )?;
         }
         Op::SortPhotos { canon } => {
             ui::show_section("Sorting photos into date-based directories");

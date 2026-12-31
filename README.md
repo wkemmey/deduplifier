@@ -15,6 +15,7 @@ A Rust command-line application that scans directories, computes hashes for file
 - **Interactive Deletion**: With `--delete`, walks through each duplicate group and asks which copy to keep; requires typing the full path to confirm deletion
 - **Canonical Directory**: With `--canon`, automatically keeps whichever copy lives under the specified path, making bulk cleanup scriptable
 - **Consolidation Plan**: With `--plan NAME`, writes a reviewable text plan (`NAME.plan`) of safe deletions and protected version families, without changing anything
+- **Move Suggestions**: With `--plan-move NAME --canon DIR`, suggests which canon folder each folder outside canon belongs in, as a plan you review and `--apply`
 
 ## Installation
 
@@ -84,21 +85,24 @@ Write a consolidation plan to `cleanup.plan` (read-only; never overwrites an exi
 deduplifier --plan cleanup --canon /my/canon /path/to/other
 ```
 
-## Merging a folder into canon
+## Moving folders into canon
 
-`--merge` moves the contents of one or more folders into `--canon`, which here is simply the destination folder:
+`--plan-move NAME` (requires `--canon`) looks at every folder outside canon and suggests where it belongs, writing `NAME.plan` without changing anything. Run `--plan` first to remove what canon already has; what is left is unique, and the question is only where it goes. You review the plan, add your own blocks where the suggestions fall short, and `--apply` it.
 
 ```bash
-deduplifier --merge --delete --canon "/disk/kemmey2016/music" "/disk/backups/old_music" --dry-run
+deduplifier --plan-move moves --canon "/disk/kemmey2016" "/disk/backup_shiny_wd"
+deduplifier --apply moves --dry-run
 ```
 
-- Every file goes to the same relative path under canon. A folder canon does not have yet is **renamed into place whole**: instant, and the folder and everything in it keeps its dates.
-- A file already in canon with identical content is a duplicate; the source's copy is set aside.
-- A file at the same path with different content is a conflict. The **newer file by modification time** ends up in canon, and the older one is set aside. The newer one is moved into place, so it keeps its modification and creation dates. Without `--no-confirmation` you are asked per conflict (keep canon, keep source, or skip).
-- Set-aside files go to `dedup_quarantine` inside canon or the source, whichever they were in, so each stays on its own disk and can be recovered. `--purge` deletes them instead.
-- `--dry-run` reports what would be moved and which file would win each conflict, and changes nothing.
-- The database follows every move, so nothing is rehashed afterwards. Cached hashes are trusted only while a file's size and modification time still match.
-- Unlike a plan's `MERGE`, this moves everything under the source, without checking for projects, programs or bundles, and a conflict is decided by date alone (a plan's `MERGE` keeps both with a suffix).
+Each suggestion is a `MERGE` block with `delete-source: yes` and `conflicts: newest`. A folder is placed using the strongest evidence available:
+
+1. **Content**: at least half of its files (and at least 3) are already in one canon folder at the same relative paths.
+2. **Structure**: it has the same name as a canon folder *and* the same parent names (up to three levels: `taxes/2003` against `taxes/2003`, `heather/*/*` against `heather/*/*`), or at least half of its subfolder names match (so `taxes/2002..2004` belongs in `taxes/2001..2003`).
+3. **A rare name**: a descriptive name that exactly one canon folder has.
+
+Generic names (`Pictures`, `Documents`, dates …) are never enough on their own, and a tie between canon folders is never guessed. The highest folder that has a destination is moved whole, so its subfolders are not suggested separately. Where an existing destination holds a project, program or bundle, the plan says so instead of merging file by file. The dated photo tree (`YYYY-MM-DD` folders) is never a destination; `--sort-photos` owns it. Folders inside a project are never suggested.
+
+What it cannot place is listed as `UNPLACED`, with the best candidates and what the folder mostly holds. It is informational only: to place one, write a `MERGE` block for it. When several `MERGE` blocks share one `into`, a clash between them is found only when the second is applied; that entry stops without overwriting anything, and applying the plan again settles it.
 
 ## Plan files
 
@@ -115,6 +119,7 @@ MERGE
   from: /backups/new/photos/2005a
   into: /canon/photos/2005a
   delete-source: yes
+  conflicts: keep-both
   # 1261 files (3.1 GB) in from; 1180 already in into, 81 to copy (240 MB), 3 of those renamed because a different file has the same name
   # add: IMG_2001.jpg
   # add: IMG_2002.jpg  ->  IMG_2002 (from 2005a).jpg
@@ -144,7 +149,7 @@ REVIEW
 ```
 
 - `DELETE` is proposed when `src` is an exact copy of `keep` (same relative paths, identical content — safe for any file type); when `src` is (almost, ≥ 99%) all photos/music/video and every file's content already exists under `keep`; or when `src` is a folder of independent files (see below) and every file is at the same relative path in `keep`.
-- `MERGE` copies the files only `from` has into `into` (a better-placed folder that already holds most of it at the same relative paths), then removes `from`. Existing files are never overwritten: a file with the same name but different content is copied as `name (from <folder>).ext`. Set `delete-source: no` to keep `from`. Only folders of **independent files** are merged: media, documents, archives and files of unrecognised types (an iTunes library's artwork cache, say). A folder with a project marker (`Makefile`, `.sln`, `.git` …), any source code (one script is enough to make a game profile or a project one thing; `.xml`/`.json`/`.yml` data files and iTunes LP packages don't count), program components (`.dll`, `.so`, `.dylib` …) or anything inside a bundle (`.pkg`, `.mpkg`, `.rcproject`, `.framework` …) is treated as one thing and is never merged.
+- `MERGE` copies the files only `from` has into `into` (a better-placed folder that already holds most of it at the same relative paths), then removes `from`. Existing files are never overwritten: a file with the same name but different content is copied as `name (from <folder>).ext`. Set `delete-source: no` to keep `from`. `conflicts: newest` instead keeps whichever file is modified later when both folders have a different file at the same path (the other is quarantined); `--plan-move` writes it. If `into` does not exist, `from` is simply renamed there whole (`delete-source: yes` only; instant, and every date is kept). Only folders of **independent files** are merged: media, documents, archives and files of unrecognised types (an iTunes library's artwork cache, say). A folder with a project marker (`Makefile`, `.sln`, `.git` …), any source code (one script is enough to make a game profile or a project one thing; `.xml`/`.json`/`.yml` data files and iTunes LP packages don't count), program components (`.dll`, `.so`, `.dylib` …) or anything inside a bundle (`.pkg`, `.mpkg`, `.rcproject`, `.framework` …) is treated as one thing and is never merged.
 - `JUNK` lists regenerable or system folders to remove outright: `.app` bundles, Lightroom previews (`.lrdata`), iPhoto `Previews`/`Thumbnails`/`Data` folders, recycle bins and trash, and macOS metadata folders. Junk takes no part in any comparison, so it is never the surviving copy of anything. Unlike every other entry no copy is kept, so the evidence says how much of it exists nowhere else; delete the block if you want to keep it.
 - `SORT` (only with `--canon`) files the photos of a photo folder into `<canon>/photos/YYYY/YYYY-MM/YYYY-MM-DD/<label>/`, exactly as `--sort-photos --labels` does, so the folder's name survives as a label. A photo folder is at least 3 files, ≥ 99% photos/video (mostly stills), averaging ≥ 100 KB (so web graphics, album art and music are left alone), and not inside a source project. A photo whose content already exists anywhere under canon is removed rather than filed again (the copy in canon gets the better label or name, if the incoming one has it), junk folders inside are left alone, and the emptied folder is removed. With `--canon`, `SORT` replaces `DELETE`/`MERGE` for photo folders outside canon, because deleting or merging them would lose their names; without `--canon` no `SORT` is proposed.
 - `FAMILY` lists sibling directories that look like versions of one project or package (same relative paths, mostly identical content, some files differ). Nothing inside a family is ever proposed for deletion or merged. Folders of independent files (see `MERGE`) are not protected, since their files can be consolidated without breaking anything; with `--canon`, a folder that holds photo albums is never merged or covered as a whole, so the albums can be sorted.
@@ -182,7 +187,7 @@ deduplifier --apply cleanup --purge                        # delete outright ins
 Nothing in the file is trusted. Every entry is re-verified against the files on disk as they are right now (the database is only a cache of hashes; a file whose size or mtime no longer matches is re-hashed):
 
 - `DELETE` is carried out only if every file in `src` is in `keep` with identical content at the same relative path; for folders that are (almost) all photos/music/video, anywhere under `keep` is enough. A `keep` that is a symlink, or contains symlinks back into `src`, does not count.
-- `MERGE` needs both folders to hold only independent files (no project, program or bundle; see above). The files only `from` has are put into `into` without ever overwriting (a clash becomes `name (from <folder>).ext`). On the same disk they are **moved** (a rename: instant, no extra space, and every date, creation date included, is kept); across disks, or with `delete-source: no`, they are copied (modification time kept, every copy re-hashed; Linux cannot set a creation date). What is left of `from` is then quarantined, but only after all of its content is confirmed in `into`. With `delete-source: no` it is kept.
+- `MERGE` needs both folders to hold only independent files (no project, program or bundle; see above) when `into` exists; if it does not, `from` is renamed into place whole. The files only `from` has are put into `into` without ever overwriting (with `conflicts: keep-both` a clash becomes `name (from <folder>).ext`; with `conflicts: newest` the newer file wins and the older one is quarantined, and `--dry-run` lists each conflict with sizes and dates). On the same disk they are **moved** (a rename: instant, no extra space, and every date, creation date included, is kept); across disks, or with `delete-source: no`, they are copied (modification time kept, every copy re-hashed; Linux cannot set a creation date). What is left of `from` is then quarantined, but only after all of its content is confirmed in `into`. With `delete-source: no` it is kept.
 - `JUNK` must be a folder the junk rules recognise by name; anything else is refused.
 - `SORT` needs `from` to still be (almost) all photos/video, and `into` to be inside `canon`, outside `from`. It runs the same code as `--sort-photos --labels` (dedupe against everything under canon, never overwriting), then removes housekeeping files and the emptied folder. Anything else left in `from` stays and is reported. Duplicates it removes are quarantined like everything else; `--dry-run` reports how many photos would be filed and how many removed. Moving between drives copies the file, re-checks it, then removes the original.
 - If **any** entry fails verification, or entries conflict (one removes a folder another relies on), nothing is changed and every problem is listed. A typo in the file (`DELTE`, a missing `keep:`, a relative path) is an error, never a silent skip.
@@ -209,7 +214,7 @@ The codebase is split into modules primarily to keep each piece independently te
 - **`hashing.rs`**: `compute_file_hash` and `directory_hash`, a pure function of a directory's children, so directory hashes can be computed in memory and tested without a database.
 - **`scan.rs`**: `scan_directory` ties `db` and `hashing` together — it walks the tree once, hashes new/changed files, compares everything against the database in memory, computes directory hashes bottom-up, and writes only what changed in batched transactions. Tested with temp directories and in-memory databases.
 - **`duplicates.rs`**: `find_duplicate_files` and `find_duplicate_directories` query the database for hash collisions and handle interactive deletion. Tested by seeding an in-memory database directly, so no filesystem scanning is needed.
-- **`plan.rs`**: The `--plan` analysis. Works on in-memory file rows (no database or filesystem), so it is tested with synthetic trees, including an independent replay that checks nothing in a plan can lose content.
+- **`plan.rs`**: The `--plan` analysis. Works on in-memory file rows (no database or filesystem), so it is tested with synthetic trees, including an independent replay that checks nothing in a plan can lose content. Its submodule `plan/route.rs` is the `--plan-move` matcher.
 - **`apply.rs`**: The `--apply` step. Parses a plan file strictly, re-verifies every entry against the files on disk (never trusting the plan), then carries it out. Tested with temporary directories, including a full plan → apply round trip.
 - **`classify.rs`**: File-type classes (media, documents, source, opaque) and the "bag" test that decides whether a folder's files are independent of each other.
 - **`labels.rs`**: Turns folder names into photo labels and judges whether a file name is informative; shared by `plan.rs` and `photos.rs`.
