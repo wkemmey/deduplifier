@@ -53,6 +53,44 @@ const PHOTO_VIDEO_EXTENSIONS: &[&str] = &[
     "thm",
 ];
 
+/// Files that photo programs and cameras leave next to photos, which nobody wants and which
+/// are rebuilt on demand: thumbnail databases, folder settings, HP and Picasa thumbnail
+/// indexes, and an iPod's photo cache. Only names this specific count.
+const PHOTO_JUNK_NAMES: &[&str] = &[
+    "thumbs.db",
+    "ehthumbs.db",
+    "ehthumbs_vista.db",
+    "desktop.ini",
+    ".ds_store",
+    "picasa.ini",
+    ".picasa.ini",
+    "zbthumbnail.info",
+];
+
+pub fn is_photo_junk(path: &str) -> bool {
+    let Some(name) = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if PHOTO_JUNK_NAMES.contains(&name.as_str()) {
+        return true;
+    }
+    // HP's thumbnail index: hpothb07.dat with a matching hpothb07.tif
+    if name.starts_with("hpothb") && (name.ends_with(".dat") || name.ends_with(".tif")) {
+        return true;
+    }
+    // an iPod's photo cache, but not a stray .ithmb elsewhere
+    name.ends_with(".ithmb")
+        && Path::new(path).components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("iPod Photo Cache"))
+        })
+}
+
 pub fn is_photo_or_video(path: &str) -> bool {
     extension_lower(path).is_some_and(|e| PHOTO_VIDEO_EXTENSIONS.contains(&e.as_str()))
 }
@@ -414,6 +452,22 @@ mod tests {
         assert_eq!(dominant_class(mixed.iter().map(String::as_str)), None);
         assert_eq!(dominant_class(["/a/x.itc2", "/a/y.itc"]), None);
         assert_eq!(dominant_class(["/a/Thumbs.db"]), None);
+    }
+
+    #[test]
+    fn photo_leftovers_are_recognised_by_exact_name() {
+        for path in [
+            "/a/Thumbs.db", "/a/THUMBS.DB", "/a/Picasa.ini", "/a/.picasa.ini", "/a/ZbThumbnail.info",
+            "/a/hpothb07.dat", "/a/hpothb07.tif", "/a/.DS_Store", "/a/desktop.ini",
+            "/a/iPod Photo Cache/F1/F1019.ithmb",
+        ] {
+            assert!(is_photo_junk(path), "{path}");
+        }
+        for path in [
+            "/a/IMG_1.jpg", "/a/scan.tif", "/a/notes.dat", "/a/F1019.ithmb", "/a/hpothb.jpg", "/a/data.db",
+        ] {
+            assert!(!is_photo_junk(path), "{path}");
+        }
     }
 
     #[test]

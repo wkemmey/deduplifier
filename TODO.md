@@ -149,3 +149,8 @@ Same-disk MERGE: I could make it move the unique files with a rename instead of 
 turn family into git repo
 
 
+
+cargo run -- --sort-photos --labels --delete --no-confirmation --canon "/run/media/whit/Seagate Backup Plus Drive/kemmey2016/photos" "/run/media/whit/Seagate Backup Plus Drive/kemmey2016/pictures"
+
+cargo run -- --sort-photos --labels --delete --no-confirmation --canon "/run/media/whit/Seagate Backup Plus Drive/kemmey2016/photos" "/run/media/whit/Seagate Backup Plus Drive/kemmey2016/family/Family/Photos--editable"
+

@@ -401,6 +401,7 @@ pub fn run_merge(
     canon: &Path,
     sources: &[&Path],
     no_confirmation: bool,
+    options: &merge::MergeOptions,
 ) -> Result<()> {
     for &source in sources {
         if source == canon {
@@ -410,7 +411,7 @@ pub fn run_merge(
         show_merge_header(source, canon);
         let (score, intersection, union) = merge::similarity_score(conn, canon, source)?;
         show_merge_similarity(score, intersection, union);
-        if score < merge::SIMILARITY_THRESHOLD && !no_confirmation {
+        if score < merge::SIMILARITY_THRESHOLD && !no_confirmation && !options.dry_run {
             if !prompt_low_similarity(merge::SIMILARITY_THRESHOLD)? {
                 show_merge_skipped();
                 continue;
@@ -421,12 +422,16 @@ pub fn run_merge(
             canon,
             source,
             no_confirmation,
+            options,
             |rel, dest_abs, dest_mtime, src_abs, src_mtime| {
                 let choice = prompt_merge_conflict(rel, dest_abs, dest_mtime, src_abs, src_mtime)?;
                 Ok(choice)
             },
         )?;
-        show_merge_summary(stats.moved, stats.deleted_dups, stats.skipped);
+        show_merge_summary(&stats, options);
+    }
+    if options.dry_run {
+        println!("Dry run: nothing was changed.");
     }
     Ok(())
 }
@@ -717,11 +722,21 @@ pub fn prompt_merge_conflict(
     }
 }
 
-pub fn show_merge_summary(moved: usize, deleted_dups: usize, skipped: usize) {
-    println!(
-        "  Done: {} file(s) moved/resolved, {} true duplicate(s) removed, {} skipped.",
-        moved, deleted_dups, skipped
+pub fn show_merge_summary(stats: &merge::MergeStats, options: &merge::MergeOptions) {
+    let (would, set_aside) = (
+        if options.dry_run { "would be " } else { "" },
+        if options.purge { "deleted" } else { "quarantined" },
     );
+    println!(
+        "  Done: {} file(s) {would}moved into canon, {} identical duplicate(s) {would}{set_aside}, {} skipped.",
+        stats.moved, stats.deleted_dups, stats.skipped
+    );
+    if stats.replaced + stats.kept_canon > 0 {
+        println!(
+            "  Conflicts (different content, same path): {} won by the source, whose older canon file {would}{set_aside}; {} won by canon, whose older source file {would}{set_aside}.",
+            stats.replaced, stats.kept_canon
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -957,10 +972,10 @@ pub fn show_sort_relabeled(from: &Path, to: &Path) {
     println!("  Relabeled existing copy: {} -> {}", from.display(), to.display());
 }
 
-pub fn show_sort_summary(moved: usize, skipped: usize, deleted_dups: usize, relabeled: usize) {
+pub fn show_sort_summary(moved: usize, skipped: usize, deleted_dups: usize, relabeled: usize, junk: usize) {
     println!(
-        "  Done: {} moved, {} already sorted, {} true duplicates removed, {} existing copies relabeled.",
-        moved, skipped, deleted_dups, relabeled
+        "  Done: {} moved, {} already sorted, {} true duplicates removed, {} existing copies relabeled, {} thumbnail/settings leftovers removed.",
+        moved, skipped, deleted_dups, relabeled, junk
     );
 }
 
@@ -985,7 +1000,7 @@ pub fn run_sort_photos(
             photos::SortEvent::Moved(src, dest) => show_sort_moved(src, dest),
             photos::SortEvent::Relabeled(from, to) => show_sort_relabeled(from, to),
         })?;
-        show_sort_summary(stats.moved, stats.skipped, stats.deleted_dups, stats.relabeled);
+        show_sort_summary(stats.moved, stats.skipped, stats.deleted_dups, stats.relabeled, stats.junk_removed);
     }
     Ok(())
 }

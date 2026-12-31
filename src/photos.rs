@@ -33,6 +33,8 @@ pub struct SortStats {
     pub skipped: usize,
     pub deleted_dups: usize,
     pub relabeled: usize,
+    /// Thumbnail databases and similar leftovers removed (or, with `dry_run`, that would be).
+    pub junk_removed: usize,
 }
 
 #[derive(Default)]
@@ -77,6 +79,7 @@ pub fn sort_root_opts(
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter(|e| is_media(e.path()))
+        .filter(|e| !utils::path_to_str(e.path()).is_ok_and(classify::is_photo_junk))
         .filter(|e| {
             !options.skip_junk
                 || !utils::path_to_str(e.path())
@@ -178,7 +181,34 @@ pub fn sort_root_opts(
         }
     }
 
+    // Thumbnail databases and the like, left behind by photo programs, are of no use once the
+    // photos are filed. Junk folders are left alone when asked, as for the photos.
+    let junk_files: Vec<PathBuf> = WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| {
+            !(e.depth() > 0 && e.file_type().is_dir() && e.file_name() == file_system::QUARANTINE_DIR)
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| {
+            utils::path_to_str(e.path()).is_ok_and(|p| {
+                classify::is_photo_junk(p)
+                    && !(options.skip_junk && plan::junk_folder(p, &root_str).is_some())
+            })
+        })
+        .map(|e| e.into_path())
+        .collect();
+    let junk_removed = junk_files.len();
     if !options.dry_run {
+        for file in &junk_files {
+            match &options.quarantine {
+                Some(dir) => {
+                    file_system::quarantine(file, dir)?;
+                }
+                None => file_system::delete_file(file)?,
+            }
+            db::remove_file(conn, file)?;
+        }
         file_system::delete_empty_subdirs(root)?;
     }
 
@@ -187,6 +217,7 @@ pub fn sort_root_opts(
         skipped,
         deleted_dups,
         relabeled,
+        junk_removed,
     })
 }
 
@@ -968,6 +999,61 @@ mod tests {
 
     fn sort_with(conn: &Connection, src_root: &Path, canon: &Path, options: SortOptions) -> SortStats {
         sort_root_opts(conn, src_root, canon, &options, &mut |_| ()).unwrap()
+    }
+
+    #[test]
+    fn photo_leftovers_are_removed_after_a_sort_but_only_those_exact_kinds() {
+        let dir = tempdir().unwrap();
+        let (src_root, canon) = (dir.path().join("src"), dir.path().join("canon"));
+        let conn = open_test_db();
+        let album = src_root.join("Maine Vacation");
+        photo(&album.join("IMG_1.jpg"), b"one");
+        for junk in ["Thumbs.db", "Picasa.ini", "ZbThumbnail.info", "hpothb07.dat", "hpothb07.tif", "desktop.ini"] {
+            photo(&album.join(junk), b"junk");
+        }
+        photo(&src_root.join("iPod Photo Cache/F1/F1019.ithmb"), b"cache");
+        // not junk: an .ithmb elsewhere, a real tif, a document
+        photo(&src_root.join("other/F1019.ithmb"), b"keep");
+        photo(&album.join("scan.tif"), b"keep");
+        photo(&album.join("notes.doc"), b"keep");
+
+        let stats = sort_with(&conn, &src_root, &canon, SortOptions { labels: true, ..Default::default() });
+
+        assert_eq!(stats.junk_removed, 7);
+        for gone in ["Thumbs.db", "Picasa.ini", "ZbThumbnail.info", "hpothb07.dat", "hpothb07.tif", "desktop.ini"] {
+            assert!(!album.join(gone).exists(), "{gone}");
+        }
+        assert!(!src_root.join("iPod Photo Cache").exists(), "the emptied cache folder goes too");
+        assert!(src_root.join("other/F1019.ithmb").exists());
+        // a real tif is a photo: it is filed, not deleted
+        let filed = WalkDir::new(&canon).into_iter().flatten().filter(|e| e.file_name() == "scan.tif").count();
+        assert_eq!(filed, 1);
+        assert!(album.join("notes.doc").exists());
+    }
+
+    #[test]
+    fn photo_leftovers_respect_dry_run_quarantine_and_junk_folders() {
+        let dir = tempdir().unwrap();
+        let (src_root, canon, q) = (dir.path().join("src"), dir.path().join("canon"), dir.path().join("q"));
+        let conn = open_test_db();
+        photo(&src_root.join("a/IMG_1.jpg"), b"one");
+        photo(&src_root.join("a/Thumbs.db"), b"t");
+        photo(&src_root.join("$RECYCLE.BIN/x/Thumbs.db"), b"t2");
+
+        let dry = sort_with(&conn, &src_root, &canon, SortOptions { dry_run: true, skip_junk: true, ..Default::default() });
+        assert_eq!(dry.junk_removed, 1, "the one outside the recycle bin");
+        assert!(src_root.join("a/Thumbs.db").exists());
+
+        let stats = sort_with(
+            &conn,
+            &src_root,
+            &canon,
+            SortOptions { quarantine: Some(q.clone()), skip_junk: true, ..Default::default() },
+        );
+        assert_eq!(stats.junk_removed, 1);
+        assert!(!src_root.join("a/Thumbs.db").exists());
+        assert!(src_root.join("$RECYCLE.BIN/x/Thumbs.db").exists());
+        assert!(fs::read_to_string(q.join("manifest.txt")).unwrap().contains("Thumbs.db"));
     }
 
     #[test]

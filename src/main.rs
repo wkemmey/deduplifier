@@ -68,13 +68,16 @@ without --similarity to detect any new exact duplicates that were created.")]
     #[arg(long, long_help = "\
 Merge two or more directory trees into --canon. Every file found under the \
 source directories (any directory that is not --canon) is moved into the \
-matching subdirectory path under --canon. If a file with identical content \
-already exists in --canon it is treated as a true duplicate and deleted from \
-the source. If a file with the same relative path but different content exists \
-in both places, the conflict is resolved by mtime: the newer file overwrites \
-the older one, and the older is deleted. Without --no-confirmation you are \
-prompted for each conflict and can choose to keep canon, keep source, or skip. \
-The database is updated to reflect every move and deletion.")]
+matching subdirectory path under --canon; a folder --canon does not have yet is \
+renamed into place whole (instant, and every date is kept). If a file with identical \
+content already exists in --canon it is a true duplicate, and the source's copy is set aside. \
+If a file with the same relative path but different content exists in both places, \
+the conflict is resolved by mtime: the newer file ends up in --canon (moved there, so \
+it keeps its dates) and the older one is set aside. Set-aside files go into \
+dedup_quarantine inside --canon or the source, whichever they were in; --purge deletes \
+them instead. --dry-run reports what would happen without changing anything. Without \
+--no-confirmation you are prompted for each conflict and can choose to keep canon, keep \
+source, or skip. The database is updated to reflect every move and removal.")]
     merge: bool,
 
     /// sort photos into a date-based folder hierarchy
@@ -86,7 +89,9 @@ and finally from the file's modification time if no valid EXIF date is found. \
 Files that are already in the correct destination are skipped. True duplicates \
 (identical content already present at the destination) are deleted. Name \
 collisions between files with different content are resolved by appending a \
-numeric suffix. Requires --delete and --no-confirmation because it moves and \
+numeric suffix. Thumbnail and settings leftovers that photo programs leave behind \
+(Thumbs.db, desktop.ini, Picasa.ini, ZbThumbnail.info, .DS_Store, HP's hpothb*.dat/.tif \
+and iPod Photo Cache .ithmb files) are deleted too. Requires --delete and --no-confirmation because it moves and \
 deletes files without prompting.")]
     sort_photos: bool,
 
@@ -153,16 +158,18 @@ interruption: entries whose source is already gone are skipped. Unless \
 Directory hashes in the database are refreshed by the next scan.")]
     apply: Option<PathBuf>,
 
-    /// with --apply: verify and report only; change nothing
+    /// with --apply or --merge: verify and report only; change nothing
     #[arg(long, long_help = "\
-With --apply, verify every entry and report what would happen, but change nothing.")]
+With --apply, verify every entry and report what would happen, but change nothing. \
+With --merge, report what would be moved and which file would win each conflict \
+(by modification time, without asking), but change nothing.")]
     dry_run: bool,
 
-    /// with --apply: delete removed items outright instead of quarantining them
+    /// with --apply or --merge: delete removed items outright instead of quarantining them
     #[arg(long, long_help = "\
-By default --apply moves everything it removes into a folder named dedup_quarantine \
-inside the scanned root the item was under (each root is on its own disk or folder, so the \
-move is a fast rename), numbered 00000_<name>, 00001_<name>, … with where each came from \
+By default --apply and --merge move everything they remove into a folder named \
+dedup_quarantine inside the scanned root the item was under (each root is on its own \
+disk or folder, so the move is a fast rename), numbered 00000_<name>, 00001_<name>, … with where each came from \
 recorded in dedup_quarantine/manifest.txt. Scans and plans ignore those folders. Delete \
 them yourself once you are happy. With --purge, items are deleted immediately instead \
 and no space is held back.")]
@@ -312,8 +319,8 @@ fn main() -> Result<()> {
         );
         std::process::exit(1);
     }
-    if (args.dry_run || args.purge) && args.apply.is_none() {
-        eprintln!("Error: --dry-run and --purge only apply to --apply.");
+    if (args.dry_run || args.purge) && args.apply.is_none() && !args.merge {
+        eprintln!("Error: --dry-run and --purge only apply to --apply and --merge.");
         std::process::exit(1);
     }
     if let Some(out) = args.plan.as_deref().filter(|p| p.exists()) {
@@ -438,7 +445,13 @@ fn main() -> Result<()> {
                 .filter(|&p| p != canon)
                 .collect();
             ui::show_section("Merging directories into canon");
-            ui::run_merge(&conn, canon, &sources, args.no_confirmation)?;
+            ui::run_merge(
+                &conn,
+                canon,
+                &sources,
+                args.no_confirmation,
+                &merge::MergeOptions { dry_run: args.dry_run, purge: args.purge },
+            )?;
         }
         Op::SortPhotos { canon } => {
             ui::show_section("Sorting photos into date-based directories");

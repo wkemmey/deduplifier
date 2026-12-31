@@ -1,8 +1,97 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use walkdir::WalkDir;
+
+// ---------------------------------------------------------------------------
+// Folders that are marked read-only
+// ---------------------------------------------------------------------------
+//
+// Windows sets a read-only flag on special folders (`Pictures`, anything with a
+// `desktop.ini` or Picasa settings). NTFS then shows them as `r-x` on Linux, and Linux refuses to
+// rename them, or to create or remove anything in them, although Windows itself ignores the
+// flag on folders. The helpers below clear the flag on just the folders an operation needs,
+// retry, and put the flag back.
+
+fn is_locked(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o200 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.permissions().readonly()
+    }
+}
+
+fn unlock(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    let mut permissions = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+    }
+    fs::set_permissions(path, permissions)
+}
+
+/// Run `op`. If it is refused for permission, clear the read-only flag on those of `dirs`
+/// that have it, try once more, and restore the flags. Each entry is `(folder now, where that
+/// folder is when `op` is done)`, which differ for a folder that `op` itself moves.
+fn retry_unlocked<T>(dirs: &[(&Path, &Path)], mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let error = match op() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => e,
+        other => return other,
+    };
+    let mut restore: Vec<(PathBuf, fs::Permissions)> = Vec::new();
+    for (now, later) in dirs {
+        if let Ok(meta) = fs::metadata(now) {
+            if meta.is_dir() && is_locked(&meta) && unlock(now, &meta).is_ok() {
+                restore.push((later.to_path_buf(), meta.permissions()));
+            }
+        }
+    }
+    if restore.is_empty() {
+        return Err(error);
+    }
+    let result = op();
+    for (path, permissions) in restore {
+        let _ = fs::set_permissions(path, permissions);
+    }
+    result
+}
+
+/// `fs::rename`, also for folders carrying the read-only flag (see above). Renaming a folder
+/// to a new parent needs it writable; so do the folders that lose and gain the entry.
+pub fn rename_unlocking(from: &Path, to: &Path) -> io::Result<()> {
+    let mut dirs: Vec<(&Path, &Path)> = vec![(from, to)];
+    if let Some(parent) = from.parent() {
+        dirs.push((parent, parent));
+    }
+    if let Some(parent) = to.parent() {
+        dirs.push((parent, parent));
+    }
+    retry_unlocked(&dirs, || fs::rename(from, to))
+}
+
+/// `fs::create_dir_all`, also inside a folder carrying the read-only flag.
+pub fn create_dir_all_unlocking(path: &Path) -> io::Result<()> {
+    let mut existing = path;
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    retry_unlocked(&[(existing, existing)], || fs::create_dir_all(path))
+}
 
 // ---------------------------------------------------------------------------
 // File operations
@@ -18,7 +107,7 @@ use walkdir::WalkDir;
 /// should be aware if that assumption ever changes.
 pub fn move_file(from: &Path, to: &Path) -> Result<()> {
     ensure_parent_exists(to)?;
-    match fs::rename(from, to) {
+    match rename_unlocking(from, to) {
         Ok(()) => Ok(()),
         Err(_) => {
             // rename failed — likely a cross-device move. Copy without overwriting (keeping the
@@ -57,7 +146,9 @@ pub fn copy_file(src: &Path, dst: &Path) -> Result<()> {
 
 /// Delete a single file.
 pub fn delete_file(path: &Path) -> Result<()> {
-    fs::remove_file(path).with_context(|| format!("deleting file {}", path.display()))
+    let dirs: Vec<(&Path, &Path)> = path.parent().map(|p| vec![(p, p)]).unwrap_or_default();
+    retry_unlocked(&dirs, || fs::remove_file(path))
+        .with_context(|| format!("deleting file {}", path.display()))
 }
 
 /// Copy `src` to `dst` without ever overwriting: fails if `dst` already exists. Parent
@@ -70,11 +161,11 @@ pub fn copy_new_file(src: &Path, dst: &Path) -> Result<()> {
         .with_context(|| format!("reading mtime of {}", src.display()))?;
     let mut input =
         fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)
-        .with_context(|| format!("creating {} (it must not already exist)", dst.display()))?;
+    let dst_dir: Vec<(&Path, &Path)> = dst.parent().map(|p| vec![(p, p)]).unwrap_or_default();
+    let mut output = retry_unlocked(&dst_dir, || {
+        fs::OpenOptions::new().write(true).create_new(true).open(dst)
+    })
+    .with_context(|| format!("creating {} (it must not already exist)", dst.display()))?;
     std::io::copy(&mut input, &mut output)
         .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
     output.set_modified(modified)?;
@@ -88,7 +179,24 @@ pub fn copy_new_file(src: &Path, dst: &Path) -> Result<()> {
 
 /// Recursively delete `path` and everything inside it.
 pub fn delete_dir_all(path: &Path) -> Result<()> {
-    fs::remove_dir_all(path).with_context(|| format!("removing directory tree {}", path.display()))
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // folders carrying the read-only flag cannot have anything removed from them; the
+            // whole tree is going, so clear the flag on every folder in it and try again
+            for entry in WalkDir::new(path).into_iter().flatten() {
+                if entry.file_type().is_dir() {
+                    if let Ok(meta) = entry.metadata() {
+                        if is_locked(&meta) {
+                            let _ = unlock(entry.path(), &meta);
+                        }
+                    }
+                }
+            }
+            fs::remove_dir_all(path)
+        }
+        other => other,
+    }
+    .with_context(|| format!("removing directory tree {}", path.display()))
 }
 
 /// Walk `root` bottom-up (deepest subdirectory first) and remove any empty
@@ -110,7 +218,9 @@ pub fn delete_empty_subdirs(root: &Path) -> Result<()> {
             continue;
         };
         if entries.next().is_none() {
-            match fs::remove_dir(dir) {
+            // removing a folder needs its parent writable, which a read-only flag prevents
+            let parent: Vec<(&Path, &Path)> = dir.parent().map(|p| vec![(p, p)]).unwrap_or_default();
+            match retry_unlocked(&parent, || fs::remove_dir(dir)) {
                 Ok(()) => println!("  Removed empty dir: {}", dir.display()),
                 Err(e) => eprintln!("  Warning: could not remove {}: {}", dir.display(), e),
             }
@@ -154,7 +264,7 @@ pub fn quarantine(path: &Path, dir: &Path) -> Result<PathBuf> {
         n += 1;
     };
     if path.is_dir() {
-        fs::rename(path, &dest).with_context(|| {
+        rename_unlocking(path, &dest).with_context(|| {
             format!(
                 "moving {} into the quarantine folder (it must be on the same filesystem)",
                 path.display()
@@ -183,7 +293,7 @@ pub fn quarantine(path: &Path, dir: &Path) -> Result<PathBuf> {
 /// Ensure the parent directory of `path` exists, creating it if necessary.
 fn ensure_parent_exists(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        create_dir_all_unlocking(parent)
             .with_context(|| format!("creating parent directory for {}", path.display()))?;
     }
     Ok(())
@@ -260,6 +370,72 @@ mod tests {
         assert!(move_file(&src, &dst).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"hello");
         assert!(src.exists());
+    }
+
+    /// A folder marked read-only the way Windows marks `Pictures` (NTFS shows it as `r-x`).
+    #[cfg(unix)]
+    fn lock(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_read_only_folders_can_be_moved_into_and_out_of_and_the_flag_comes_back() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/Pictures/2001")).unwrap();
+        fs::write(root.join("src/Pictures/2001/a.jpg"), b"photo").unwrap();
+        fs::create_dir_all(root.join("quarantine")).unwrap();
+        fs::create_dir_all(root.join("dest/locked")).unwrap();
+        fs::write(root.join("src/Pictures/2001/b.jpg"), b"two").unwrap();
+        lock(&root.join("src/Pictures/2001"));
+        lock(&root.join("src/Pictures"));
+        lock(&root.join("dest/locked"));
+
+        // a locked folder renamed to another parent
+        let moved = quarantine(&root.join("src/Pictures"), &root.join("quarantine")).unwrap();
+        assert!(!root.join("src/Pictures").exists());
+        assert_eq!(fs::read(moved.join("2001/a.jpg")).unwrap(), b"photo");
+        assert_eq!(mode(&moved), 0o555, "the flag is put back");
+
+        // a file moved out of a locked folder and into another
+        let out = root.join("quarantine/2001_copy");
+        fs::create_dir_all(&out).unwrap();
+        move_file(&moved.join("2001/b.jpg"), &root.join("dest/locked/b.jpg")).unwrap();
+        assert_eq!(fs::read(root.join("dest/locked/b.jpg")).unwrap(), b"two");
+        assert_eq!(mode(&root.join("dest/locked")), 0o555);
+        // a new folder made inside a locked one
+        copy_new_file(&moved.join("2001/a.jpg"), &root.join("dest/locked/new/a.jpg")).unwrap();
+        assert!(root.join("dest/locked/new/a.jpg").exists());
+
+        // the files and folders can be removed too
+        delete_file(&root.join("dest/locked/b.jpg")).unwrap();
+        delete_dir_all(&moved).unwrap();
+        assert!(!moved.exists());
+
+        // an empty folder inside a locked one can be removed too
+        lock_off(&root.join("dest/locked"));
+        fs::create_dir_all(root.join("dest/locked/empty")).unwrap();
+        lock(&root.join("dest/locked"));
+        delete_empty_subdirs(&root.join("dest")).unwrap();
+        assert!(!root.join("dest/locked/empty").exists());
+        assert_eq!(mode(&root.join("dest/locked")), 0o555);
+
+        // let the temp dir clean up
+        lock_off(&root.join("dest/locked"));
+    }
+
+    #[cfg(unix)]
+    fn lock_off(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

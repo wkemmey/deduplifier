@@ -84,6 +84,22 @@ Write a consolidation plan to `cleanup.plan` (read-only; never overwrites an exi
 deduplifier --plan cleanup --canon /my/canon /path/to/other
 ```
 
+## Merging a folder into canon
+
+`--merge` moves the contents of one or more folders into `--canon`, which here is simply the destination folder:
+
+```bash
+deduplifier --merge --delete --canon "/disk/kemmey2016/music" "/disk/backups/old_music" --dry-run
+```
+
+- Every file goes to the same relative path under canon. A folder canon does not have yet is **renamed into place whole**: instant, and the folder and everything in it keeps its dates.
+- A file already in canon with identical content is a duplicate; the source's copy is set aside.
+- A file at the same path with different content is a conflict. The **newer file by modification time** ends up in canon, and the older one is set aside. The newer one is moved into place, so it keeps its modification and creation dates. Without `--no-confirmation` you are asked per conflict (keep canon, keep source, or skip).
+- Set-aside files go to `dedup_quarantine` inside canon or the source, whichever they were in, so each stays on its own disk and can be recovered. `--purge` deletes them instead.
+- `--dry-run` reports what would be moved and which file would win each conflict, and changes nothing.
+- The database follows every move, so nothing is rehashed afterwards. Cached hashes are trusted only while a file's size and modification time still match.
+- Unlike a plan's `MERGE`, this moves everything under the source, without checking for projects, programs or bundles, and a conflict is decided by date alone (a plan's `MERGE` keeps both with a suffix).
+
 ## Plan files
 
 `--plan NAME` analyses the database and writes `NAME.plan`, proposing what could be removed or merged, without touching any file. Blocks are separated by blank lines; `key: value` lines are data and lines starting with `#` are comments (evidence for you to read). The header shows, per file type, how much is duplicated and how much the plan removes.
@@ -150,6 +166,7 @@ canon/2010/2010-07/2010-07-14/maine_vacation/IMG_1234.jpg
 - The label is the nearest informative folder name (the photo's folder and up to two above it). Generic names — `Pictures`, `Originals`, `Modified`, `to_be_edited`, camera folders, dates, month names — are skipped, and the label is lowercased with underscores. Use `--label-ignore whit,laptop,…` for owner, machine and backup names that only you know are meaningless.
 - With `--labels`, identical content anywhere under canon counts as a duplicate: one copy is kept, in the more informative folder and with the more informative file name (`megan_blowing_candles.jpg` beats `IMG_1234.jpg`). An existing copy is moved or renamed if the incoming duplicate is better named.
 - Every original folder name is appended to `albums_catalog.txt` at the root of canon, so a name is never lost when photos merge into a folder with a different label.
+- Leftovers that photo programs and cameras scatter next to photos are removed once the photos are filed (and quarantined, in a plan's `SORT`): `Thumbs.db`, `ehthumbs.db`, `desktop.ini`, `.DS_Store`, `Picasa.ini`, `.picasa.ini`, `ZbThumbnail.info`, HP's `hpothb*.dat`/`.tif` thumbnail index, and `.ithmb` files inside an `iPod Photo Cache` folder. Only these exact names count; a real `.tif` or an `.ithmb` anywhere else is left alone, and so is anything inside a junk folder when `SORT` skips those.
 - Photos already in a plain date folder stay valid; labeled and unlabeled photos can share a date.
 
 ## Applying a plan
@@ -172,6 +189,7 @@ Nothing in the file is trusted. Every entry is re-verified against the files on 
 - A plan can be applied again after an interruption: entries whose source is already gone count as done.
 - Unless you pass `--purge`, nothing is deleted: every removed folder, and every duplicate photo a `SORT` removes, is moved into a `dedup_quarantine` folder directly inside the scanned root it was under (the plan lists the roots in `ROOT` blocks; with nested roots the innermost wins). That keeps each move on one disk, so it is a fast rename even when the plan spans several disks. Items are numbered `00000_<name>`, and `dedup_quarantine/manifest.txt` records where each came from. Scans, plans and `--sort-photos` ignore these folders, so a quarantined copy is never mistaken for a surviving one. Disk space is not freed until you delete them yourself. An entry that is not under any `ROOT` is refused, and `--dry-run` checks each quarantine location up front.
 - Directory hashes in the database are refreshed by the next scan.
+- Windows marks special folders (`Pictures`, folders with a `desktop.ini` or Picasa settings) read-only, which NTFS shows on Linux as `r-x`; Linux then refuses to move them or to add or remove anything in them. Apply clears that flag on just the folders an operation needs, retries, and puts it back.
 
 ## How It Works
 

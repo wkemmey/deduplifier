@@ -892,7 +892,7 @@ pub fn run_entry(
             let stats = sort_entry(conn, from, into, canon, options, on_event)?;
             outcome.moved_files = stats.moved;
             outcome.moved_bytes = if files == 0 { 0 } else { bytes / files as u64 * stats.moved as u64 };
-            outcome.removed_files = stats.deleted_dups;
+            outcome.removed_files = stats.deleted_dups + stats.junk_removed;
         }
         _ => bail!("internal error: entry and check do not match"),
     }
@@ -926,10 +926,11 @@ fn sort_entry(
         (false, false) => "removed",
     };
     on_event(&format!(
-        "Sorted {} photos into {} ({} duplicates of photos already under canon, {action})",
+        "Sorted {} photos into {} ({} duplicates of photos already under canon and {} thumbnail/settings leftovers, {action})",
         stats.moved,
         into.display(),
         stats.deleted_dups,
+        stats.junk_removed,
     ));
     if options.dry_run {
         return Ok(stats);
@@ -969,10 +970,10 @@ fn move_into_place(conn: &Connection, copy: &Copy) -> Result<bool> {
         bail!("{} changed since it was verified", copy.src.display());
     }
     if let Some(parent) = copy.dest.parent() {
-        fs::create_dir_all(parent)
+        file_system::create_dir_all_unlocking(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    if fs::rename(&copy.src, &copy.dest).is_err() {
+    if file_system::rename_unlocking(&copy.src, &copy.dest).is_err() {
         return Ok(false);
     }
     db::move_file(conn, &copy.src, &copy.dest)?;
@@ -1709,7 +1710,8 @@ REVIEW
         assert!(matches!(check(&conn, &entry), Ok(Checked::Sort { files: 3, .. })));
         let outcome = run_entry(&conn, &entry, &Options::default(), &mut |_| ()).unwrap();
 
-        assert_eq!((outcome.moved_files, outcome.removed_files), (2, 1));
+        // one duplicate already in canon, plus the folder's Thumbs.db
+        assert_eq!((outcome.moved_files, outcome.removed_files), (2, 2));
         assert!(!from.exists(), "an emptied folder, even with a Thumbs.db, is removed");
         let filed: Vec<String> = tree(&canon.join("photos"))
             .into_iter()
@@ -1735,8 +1737,10 @@ REVIEW
 
         let dry = Options { dry_run: true, ..Options::default() };
         let outcome = run_entry(&conn, &entry, &dry, &mut |_| ()).unwrap();
-        assert_eq!((outcome.moved_files, outcome.removed_files), (2, 1));
+        // one duplicate already in canon, plus the folder's Thumbs.db
+        assert_eq!((outcome.moved_files, outcome.removed_files), (2, 2));
         assert!(from.join("IMG_1.jpg").exists() && from.join("IMG_3.jpg").exists());
+        assert!(from.join("Thumbs.db").exists(), "a dry run removes nothing");
         assert!(!canon.join("photos/albums_catalog.txt").exists());
 
         let q = dir.path().join(file_system::QUARANTINE_DIR);

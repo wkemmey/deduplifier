@@ -262,20 +262,38 @@ pub fn move_file(conn: &Connection, old_path: &Path, new_path: &Path) -> Result<
     Ok(())
 }
 
+/// Rename the file and directory records at or below `old` so they sit below `new`, as when
+/// a whole folder has been renamed on disk. Records already at the new paths (ghosts of
+/// something moved by another program) are replaced. Records keep their hashes and sizes.
+pub fn move_subtree(conn: &Connection, old: &Path, new: &Path) -> Result<()> {
+    let sep = std::path::MAIN_SEPARATOR;
+    let old = utils::path_to_str(old)?.trim_end_matches(sep).to_string();
+    let new = utils::path_to_str(new)?.trim_end_matches(sep).to_string();
+    let (old_start, old_end) = subtree_bounds(&old);
+    let (new_start, new_end) = subtree_bounds(&new);
+    let prefix_len = old.chars().count() as i64;
+    let tx = conn.unchecked_transaction()?;
+    for table in ["files", "directories"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE path = ?1 OR (path >= ?2 AND path < ?3)"),
+            params![new, new_start, new_end],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET path = ?1 || substr(path, ?2) \
+                 WHERE path = ?3 OR (path >= ?4 AND path < ?5)"
+            ),
+            params![new, prefix_len + 1, old, old_start, old_end],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Delete a single file record.
 pub fn remove_file(conn: &Connection, path: &Path) -> Result<()> {
     let path_str = utils::path_to_str(path)?;
     conn.execute("DELETE FROM files WHERE path = ?1", params![path_str])?;
-    Ok(())
-}
-
-/// Update only the hash of an existing file record.
-pub fn update_file_hash(conn: &Connection, path: &Path, hash: &str) -> Result<()> {
-    let path_str = utils::path_to_str(path)?;
-    conn.execute(
-        "UPDATE files SET hash = ?1 WHERE path = ?2",
-        params![hash, path_str],
-    )?;
     Ok(())
 }
 
@@ -610,22 +628,6 @@ mod tests {
         let conn = open_test_db();
         // Should not error even if the file doesn't exist
         remove_file(&conn, Path::new("/no/such/file.txt")).unwrap();
-    }
-
-    // -----------------------------------------------------------------------
-    // update_file_hash
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_update_file_hash() {
-        let conn = open_test_db();
-        insert_file_raw(&conn, "/f.txt", "old_hash", 10, 1);
-        update_file_hash(&conn, Path::new("/f.txt"), "new_hash").unwrap();
-        let rec = get_file(&conn, Path::new("/f.txt")).unwrap().unwrap();
-        assert_eq!(rec.hash, "new_hash");
-        // Other fields unchanged
-        assert_eq!(rec.size, 10);
-        assert_eq!(rec.modified, 1);
     }
 
     // -----------------------------------------------------------------------
