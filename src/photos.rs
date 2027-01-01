@@ -468,19 +468,54 @@ fn photo_date(path: &Path) -> Result<(i32, u32, u32)> {
     mtime_date(path)
 }
 
+/// How much of a TIFF-based file (RAW photos) is read before giving up on finding the date there.
+const TIFF_PREFIX_BYTES: u64 = 512 * 1024;
+
+const ORIGINAL_DATE_TAGS: &[exif::Tag] = &[exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized];
+
 fn exif_date(path: &Path) -> Option<(i32, u32, u32)> {
+    if let Some(date) = tiff_prefix_date(path) {
+        return Some(date);
+    }
     let file = fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file);
     let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
-
     // Prefer DateTimeOriginal, fall back to DateTimeDigitized, then DateTime
-    let tags = [
-        exif::Tag::DateTimeOriginal,
-        exif::Tag::DateTimeDigitized,
-        exif::Tag::DateTime,
-    ];
+    date_from_exif(
+        &exif,
+        &[
+            exif::Tag::DateTimeOriginal,
+            exif::Tag::DateTimeDigitized,
+            exif::Tag::DateTime,
+        ],
+    )
+}
 
-    for tag in &tags {
+/// RAW formats (`.CR2`, `.NEF`, `.ARW`, `.DNG` …) are TIFF files of 20 MB or more, and the
+/// EXIF library reads the whole file for them. The capture date is near the start, so try the
+/// first part alone; `None` means it was not found there and the caller reads everything.
+/// Only the capture dates count here: a file's `DateTime` can be a later edit.
+fn tiff_prefix_date(path: &Path) -> Option<(i32, u32, u32)> {
+    use std::io::Read;
+    let mut prefix = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(TIFF_PREFIX_BYTES)
+        .read_to_end(&mut prefix)
+        .ok()?;
+    if !(prefix.starts_with(b"II*\0") || prefix.starts_with(b"MM\0*")) {
+        return None;
+    }
+    let exif = exif::Reader::new()
+        .continue_on_error(true)
+        .read_raw(prefix)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()?;
+    date_from_exif(&exif, ORIGINAL_DATE_TAGS)
+}
+
+fn date_from_exif(exif: &exif::Exif, tags: &[exif::Tag]) -> Option<(i32, u32, u32)> {
+    for tag in tags {
         if let Some(field) = exif.get_field(*tag, exif::In::PRIMARY) {
             if let exif::Value::Ascii(ref vecs) = field.value {
                 if let Some(bytes) = vecs.first() {
@@ -590,6 +625,52 @@ mod tests {
         assert_eq!(parse_exif_date("not a date"), None);
     }
 
+    /// A little-endian TIFF whose IFD0 points at an EXIF IFD at `exif_at`, holding
+    /// DateTimeOriginal `date`, followed by zeros up to `total` bytes.
+    fn tiff_with_date(date: &str, exif_at: usize, total: usize) -> Vec<u8> {
+        let mut out = vec![0u8; total];
+        out[..8].copy_from_slice(b"II*\0\x08\0\0\0");
+        // IFD0 at 8: one entry, ExifIFD pointer (0x8769, LONG, 1)
+        let mut ifd0 = Vec::new();
+        ifd0.extend_from_slice(&1u16.to_le_bytes());
+        ifd0.extend_from_slice(&0x8769u16.to_le_bytes());
+        ifd0.extend_from_slice(&4u16.to_le_bytes());
+        ifd0.extend_from_slice(&1u32.to_le_bytes());
+        ifd0.extend_from_slice(&(exif_at as u32).to_le_bytes());
+        ifd0.extend_from_slice(&0u32.to_le_bytes());
+        out[8..8 + ifd0.len()].copy_from_slice(&ifd0);
+        // EXIF IFD: one entry, DateTimeOriginal (0x9003, ASCII, 20) stored right after it
+        let value_at = exif_at + 2 + 12 + 4;
+        let mut exif = Vec::new();
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x9003u16.to_le_bytes());
+        exif.extend_from_slice(&2u16.to_le_bytes());
+        exif.extend_from_slice(&20u32.to_le_bytes());
+        exif.extend_from_slice(&(value_at as u32).to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        out[exif_at..exif_at + exif.len()].copy_from_slice(&exif);
+        out[value_at..value_at + date.len()].copy_from_slice(date.as_bytes());
+        out
+    }
+
+    #[test]
+    fn a_raw_files_date_is_found_in_its_first_part() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.CR2");
+        fs::write(&path, tiff_with_date("2012:05:06 07:08:09", 100, 3 << 20)).unwrap();
+        assert_eq!(tiff_prefix_date(&path), Some((2012, 5, 6)));
+        assert_eq!(exif_date(&path), Some((2012, 5, 6)));
+    }
+
+    #[test]
+    fn a_date_beyond_the_first_part_is_still_found_by_reading_the_whole_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("b.CR2");
+        let at = (TIFF_PREFIX_BYTES as usize) + 4096;
+        fs::write(&path, tiff_with_date("2011:01:02 03:04:05", at, at + 4096)).unwrap();
+        assert_eq!(tiff_prefix_date(&path), None);
+        assert_eq!(exif_date(&path), Some((2011, 1, 2)));
+    }
     // -- Unit: is_media ------------------------------------------------------
 
     #[test]
